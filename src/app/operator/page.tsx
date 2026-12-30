@@ -423,7 +423,6 @@ export default function OperatorPage() {
 
   const triggerShowcase = () => {
     if (isRollingRef.current || !selectedPrize) return;
-    sfx.playShowcaseImpact();
     setStageState("showcase");
     setPendingWinner(null);
     setWinnerConfirmed(false);
@@ -649,7 +648,6 @@ export default function OperatorPage() {
     setRooms(nextRooms);
     setPrizes(nextPrizes);
     setWinnerConfirmed(true);
-    sfx.playConfirm();
     broadcast({
       winnerConfirmed: true,
       winners: nextWinners,

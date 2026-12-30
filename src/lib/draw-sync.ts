@@ -114,11 +114,25 @@ export function loadStageSnapshot(): SyncedDrawState | null {
 
 export function subscribeStageState(onUpdate: (snapshot: SyncedDrawState) => void) {
   if (typeof window === "undefined") return () => {};
+  let lastStamp = 0;
+  let lastKey = "";
+
+  const deliver = (snapshot: SyncedDrawState | null | undefined) => {
+    if (!snapshot) return;
+    const key = `${snapshot.eventStamp}:${snapshot.lastAction || ""}:${snapshot.drawPhase || ""}:${snapshot.lockedCount}`;
+    if (snapshot.eventStamp && snapshot.eventStamp === lastStamp && key === lastKey) {
+      return;
+    }
+    if (snapshot.eventStamp) lastStamp = snapshot.eventStamp;
+    lastKey = key;
+    onUpdate(snapshot);
+  };
+
   let ch: BroadcastChannel | null = null;
   try {
     ch = new BroadcastChannel(CHANNEL_NAME);
     ch.onmessage = (e: MessageEvent<SyncedDrawState>) => {
-      if (e.data) onUpdate(e.data);
+      deliver(e.data);
     };
   } catch {
     ch = null;
@@ -127,7 +141,7 @@ export function subscribeStageState(onUpdate: (snapshot: SyncedDrawState) => voi
   const onStorage = (e: StorageEvent) => {
     if (e.key === STORAGE_KEY && e.newValue) {
       try {
-        onUpdate(JSON.parse(e.newValue) as SyncedDrawState);
+        deliver(JSON.parse(e.newValue) as SyncedDrawState);
       } catch {
         // ignore parse errors
       }

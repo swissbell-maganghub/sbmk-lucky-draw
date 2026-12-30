@@ -204,23 +204,8 @@ class SoundEngine {
       this.stopAllOneShots();
     }
     this.fadeBgmTo(0.04, 150);
-    const rate = step === 1 ? 1.2 : step === 2 ? 1.08 : 0.98;
+    const rate = step === 1 ? 1.18 : step === 2 ? 1.08 : 0.98;
     this.playFile("countdownBeep", 0.85, rate);
-
-    const ctx = this.ensure();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = "sine";
-    osc.frequency.setValueAtTime(step === 1 ? 150 : 115, now);
-    osc.frequency.exponentialRampToValueAtTime(36, now + 0.32);
-    gain.gain.setValueAtTime(0.24, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.38);
   }
 
   startTensionLoop() {
