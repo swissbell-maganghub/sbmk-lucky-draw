@@ -71,12 +71,24 @@ function PrizeVisual({
   return <PrizeVectorArt kind={svgKey || "voucher"} />;
 }
 
+const DIGIT_ALPHABET = "0123456789";
+
+function randomDigits(len: number): string {
+  let out = "";
+  for (let i = 0; i < len; i += 1) {
+    out += DIGIT_ALPHABET[Math.floor(Math.random() * DIGIT_ALPHABET.length)];
+  }
+  return out;
+}
+
 export default function StagePage() {
   const [snap, setSnap] = useState<SyncedDrawState>(DEFAULT_SNAPSHOT);
+  const [displayRoomNo, setDisplayRoomNo] = useState<string>("0000");
   const [clock, setClock] = useState("--:--:-- WITA");
   const [bloomKey, setBloomKey] = useState(0);
   const [muted, setMuted] = useState(false);
   const winnerCardRef = useRef<HTMLDivElement>(null);
+  const roomPoolRef = useRef<string[]>([]);
   const prefersReducedMotion = useReducedMotion();
 
   useEffect(() => {
@@ -87,6 +99,9 @@ export default function StagePage() {
     sfx.unlock();
 
     const unsub = subscribeStageState((next) => {
+      if (Array.isArray(next.roomPool) && next.roomPool.length > 0) {
+        roomPoolRef.current = next.roomPool;
+      }
       setSnap(next);
       if (next.lastAction === "AUDIO" && typeof next.muted === "boolean") {
         sfx.setMuted(next.muted);
@@ -108,6 +123,9 @@ export default function StagePage() {
           break;
         case "ROLL_START":
           sfx.startTensionLoop();
+          break;
+        case "DECEL_START":
+          sfx.playSuspenseBeat();
           break;
         case "TICK":
           break;
@@ -158,6 +176,42 @@ export default function StagePage() {
       window.removeEventListener("keydown", unlockAudio);
     };
   }, []);
+
+  useEffect(() => {
+    const phase = snap.drawPhase || "idle";
+    if (snap.stageState === "rolling" && phase === "rolling") {
+      const spinOnce = () => {
+        const pool = roomPoolRef.current;
+        if (pool.length > 0) {
+          setDisplayRoomNo(pool[Math.floor(Math.random() * pool.length)]);
+        } else {
+          setDisplayRoomNo(randomDigits((snap.rollingRoomNo || "0000").length));
+        }
+      };
+      spinOnce();
+      const id = setInterval(spinOnce, 55);
+      return () => clearInterval(id);
+    }
+
+    if (snap.stageState === "rolling" && phase === "decelerating") {
+      const base = snap.rollingRoomNo || "0000";
+      const len = base.length;
+      const locked = Math.min(len, Math.max(0, snap.lockedCount || 0));
+      const scrambleOnce = () => {
+        let out = base.slice(0, locked);
+        for (let i = locked; i < len; i += 1) {
+          out += DIGIT_ALPHABET[Math.floor(Math.random() * DIGIT_ALPHABET.length)];
+        }
+        setDisplayRoomNo(out);
+      };
+      scrambleOnce();
+      if (locked >= len) return;
+      const id = setInterval(scrambleOnce, 65);
+      return () => clearInterval(id);
+    }
+
+    setDisplayRoomNo(snap.rollingRoomNo || "0000");
+  }, [snap.stageState, snap.drawPhase, snap.rollingRoomNo, snap.lockedCount]);
 
   useEffect(() => {
     if (snap.stageState === "winner" && winnerCardRef.current && !prefersReducedMotion) {
@@ -408,7 +462,7 @@ export default function StagePage() {
               </div>
 
               <div className="flex items-center justify-center gap-3 sm:gap-5 flex-wrap">
-                {(snap.rollingRoomNo || "0000").split("").map((ch, idx) => {
+                {(displayRoomNo || "0000").split("").map((ch, idx) => {
                   const locked = idx < snap.lockedCount;
                   return (
                     <motion.div
@@ -436,11 +490,15 @@ export default function StagePage() {
               <div className="inline-flex items-center gap-3 px-6 py-1.5 rounded-full border border-white/65 bg-black/55 font-geo text-xs font-bold tracking-[0.26em] uppercase text-white">
                 {isSuspense ? "AND THE WINNER IS..." : "ROOM"}
               </div>
-              <div className="h-1 w-full rounded-full bg-white/15 overflow-hidden">
-                <div
-                  className="h-full bg-gradient-to-r from-zinc-500 via-white to-zinc-200 transition-all duration-150"
-                  style={{ width: `${snap.rollProgress}%` }}
-                />
+              <div className="relative h-1 w-full rounded-full bg-white/15 overflow-hidden">
+                {phase === "rolling" ? (
+                  <div className="spin-indeterminate-bar h-full w-2/5 rounded-full bg-gradient-to-r from-transparent via-white to-transparent" />
+                ) : (
+                  <div
+                    className="h-full bg-gradient-to-r from-zinc-500 via-white to-zinc-200 transition-all duration-150"
+                    style={{ width: `${snap.rollProgress}%` }}
+                  />
+                )}
               </div>
             </div>
           </motion.div>

@@ -49,7 +49,7 @@ import {
   loadOperatorState,
   publishStageState,
   saveOperatorState,
-  type DrawDurationMode,
+  type DrawPhase,
 } from "@/lib/draw-sync";
 import { PrizeManagerModal } from "@/components/operator/PrizeManagerModal";
 import { ImportPreviewModal } from "@/components/operator/ImportPreviewModal";
@@ -57,17 +57,9 @@ import { ExclusionRulesPanel } from "@/components/operator/ExclusionRulesPanel";
 import { RoomEditModal } from "@/components/operator/RoomEditModal";
 import { sfx } from "@/lib/sfx";
 
+const COUNTDOWN_STEP_MS = 1000;
 const CRASH_AT_MS = 4275;
 const LOCK_SPAN_MS = 3200;
-
-const DURATION_CONFIG: Record<
-  DrawDurationMode,
-  { label: string; countdownStepMs: number; rollMs: number }
-> = {
-  standard: { label: "9s", countdownStepMs: 1000, rollMs: 2000 },
-  dramatic: { label: "11s", countdownStepMs: 1000, rollMs: 4000 },
-  finale: { label: "14s", countdownStepMs: 1000, rollMs: 6800 },
-};
 
 type OperatorTab = "draw" | "prizes" | "rooms";
 type RoomFilterTab = "ALL" | RoomStatus;
@@ -97,8 +89,8 @@ export default function OperatorPage() {
   const [exclusionRules, setExclusionRules] = useState<ExclusionRule[]>(DEFAULT_EXCLUDED_ROOMS);
   const [activeSession, setActiveSession] = useState<PrizeSession | "ALL">(1);
   const [selectedPrizeId, setSelectedPrizeId] = useState<string>(INITIAL_PRIZES[0].id);
-  const [drawDurationMode, setDrawDurationMode] = useState<DrawDurationMode>("dramatic");
   const [stageState, setStageState] = useState<StageViewState>("standby");
+  const [drawPhase, setDrawPhase] = useState<DrawPhase>("idle");
   const [isRolling, setIsRolling] = useState(false);
   const [isDecelerating, setIsDecelerating] = useState(false);
   const [pendingWinner, setPendingWinner] = useState<RoomEntry | null>(null);
@@ -120,20 +112,16 @@ export default function OperatorPage() {
   const [importing, setImporting] = useState(false);
 
   const rollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const autoStopRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const seqTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
   const isRollingRef = useRef(false);
   const isDecelRef = useRef(false);
+  const drawPhaseRef = useRef<DrawPhase>("idle");
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const clearAllDrawTimers = useCallback(() => {
     if (rollTimerRef.current) {
       clearTimeout(rollTimerRef.current);
       rollTimerRef.current = null;
-    }
-    if (autoStopRef.current) {
-      clearTimeout(autoStopRef.current);
-      autoStopRef.current = null;
     }
     seqTimersRef.current.forEach((id) => clearTimeout(id));
     seqTimersRef.current = [];
@@ -180,9 +168,8 @@ export default function OperatorPage() {
     (overrides: Partial<Parameters<typeof publishStageState>[0]> = {}) => {
       publishStageState({
         stageState,
-        drawPhase: "idle",
+        drawPhase: drawPhaseRef.current,
         countdownValue: null,
-        drawDurationMode,
         selectedPrize,
         eligibleCount: eligibleRooms.length,
         excludedCount,
@@ -203,7 +190,6 @@ export default function OperatorPage() {
     },
     [
       stageState,
-      drawDurationMode,
       selectedPrize,
       eligibleRooms.length,
       excludedCount,
@@ -243,9 +229,10 @@ export default function OperatorPage() {
       setWinners(nextWinners);
       setRooms(recomputeRoomStatuses(rawRooms, nextRules, nextWinners));
       setSelectedPrizeId(saved.selectedPrizeId || nextPrizes[0].id);
-      if (saved.drawDurationMode) setDrawDurationMode(saved.drawDurationMode);
       const safeStage = saved.stageState === "rolling" ? "standby" : saved.stageState || "standby";
       setStageState(safeStage);
+      drawPhaseRef.current = safeStage === "winner" ? "winner" : "idle";
+      setDrawPhase(drawPhaseRef.current);
       setPendingWinner(saved.stageState === "rolling" ? null : saved.pendingWinner ?? null);
       setWinnerConfirmed(saved.stageState === "rolling" ? false : Boolean(saved.winnerConfirmed));
     };
@@ -286,7 +273,6 @@ export default function OperatorPage() {
       winners,
       exclusionRules,
       selectedPrizeId,
-      drawDurationMode,
       stageState: isRolling ? ("standby" as const) : stageState,
       pendingWinner,
       winnerConfirmed,
@@ -315,7 +301,6 @@ export default function OperatorPage() {
     winners,
     exclusionRules,
     selectedPrizeId,
-    drawDurationMode,
     stageState,
     isRolling,
     pendingWinner,
@@ -324,10 +309,10 @@ export default function OperatorPage() {
   ]);
 
   useEffect(() => {
-    if (stateHydrated) {
+    if (stateHydrated && !isRolling) {
       broadcast();
     }
-  }, [stateHydrated, broadcast]);
+  }, [stateHydrated, isRolling, broadcast]);
 
   const handleLogout = async () => {
     clearAllDrawTimers();
@@ -349,6 +334,8 @@ export default function OperatorPage() {
     clearAllDrawTimers();
     isRollingRef.current = false;
     isDecelRef.current = false;
+    drawPhaseRef.current = "idle";
+    setDrawPhase("idle");
     setIsRolling(false);
     setIsDecelerating(false);
     const resetRooms = recomputeRoomStatuses(SAMPLE_ROOMS, DEFAULT_EXCLUDED_ROOMS, []);
@@ -404,6 +391,8 @@ export default function OperatorPage() {
     clearAllDrawTimers();
     isRollingRef.current = false;
     isDecelRef.current = false;
+    drawPhaseRef.current = "idle";
+    setDrawPhase("idle");
     setIsRolling(false);
     setIsDecelerating(false);
     setStageState("standby");
@@ -423,18 +412,22 @@ export default function OperatorPage() {
 
   const triggerShowcase = () => {
     if (isRollingRef.current || !selectedPrize) return;
+    drawPhaseRef.current = "idle";
+    setDrawPhase("idle");
     setStageState("showcase");
     setPendingWinner(null);
     setWinnerConfirmed(false);
-    broadcast({ stageState: "showcase", pendingWinner: null, winnerConfirmed: false, lastAction: "SHOWCASE" });
+    broadcast({ stageState: "showcase", drawPhase: "idle", pendingWinner: null, winnerConfirmed: false, lastAction: "SHOWCASE" });
   };
 
   const stopRollingAndReveal = useCallback(() => {
-    if (!isRollingRef.current || isDecelRef.current) return;
+    if (!isRollingRef.current || isDecelRef.current || drawPhaseRef.current !== "rolling") return;
     clearAllDrawTimers();
 
     if (eligibleRooms.length === 0) {
       isRollingRef.current = false;
+      drawPhaseRef.current = "idle";
+      setDrawPhase("idle");
       setIsRolling(false);
       showToast("No eligible rooms remaining.", "error");
       return;
@@ -445,11 +438,12 @@ export default function OperatorPage() {
     const chosen = eligibleRooms[arr[0] % eligibleRooms.length];
 
     isDecelRef.current = true;
+    drawPhaseRef.current = "decelerating";
+    setDrawPhase("decelerating");
     setIsDecelerating(true);
 
     const targetRoom = chosen.roomNo;
     const len = targetRoom.length;
-    const digitAlphabet = "0123456789";
 
     const lockTimes: number[] = [];
     for (let i = 0; i < len; i += 1) {
@@ -458,70 +452,43 @@ export default function OperatorPage() {
       lockTimes.push(Math.round(eased * LOCK_SPAN_MS));
     }
 
-    let currentLocked = 0;
-    const pushSpinFrame = (lockedCount: number, isLockEvent: boolean) => {
-      let displayRoom = "";
-      for (let i = 0; i < len; i += 1) {
-        displayRoom +=
-          i < lockedCount
-            ? targetRoom[i]
-            : digitAlphabet[Math.floor(Math.random() * digitAlphabet.length)];
-      }
-      const progress = Math.min(98, Math.round(68 + (lockedCount / Math.max(1, len)) * 30));
-      broadcast({
-        stageState: "rolling",
-        drawPhase: "decelerating",
-        countdownValue: null,
-        isRolling: true,
-        isDecelerating: true,
-        rollingRoomNo: displayRoom,
-        lockedCount,
-        rollProgress: progress,
-        lastAction: isLockEvent ? "LOCK_CHAR" : "TICK",
-      });
-    };
-
     broadcast({
       stageState: "rolling",
       drawPhase: "decelerating",
       countdownValue: null,
       isRolling: true,
       isDecelerating: true,
-      rollingRoomNo: targetRoom
-        .split("")
-        .map(() => digitAlphabet[Math.floor(Math.random() * digitAlphabet.length)])
-        .join(""),
+      rollingRoomNo: "0".repeat(len),
       lockedCount: 0,
       rollProgress: 68,
-      lastAction: "SUSPENSE",
+      lastAction: "DECEL_START",
     });
-
-    const scramble = () => {
-      if (!isRollingRef.current || !isDecelRef.current || currentLocked >= len) return;
-      pushSpinFrame(currentLocked, false);
-      rollTimerRef.current = setTimeout(scramble, 75);
-    };
-    rollTimerRef.current = setTimeout(scramble, 75);
 
     lockTimes.forEach((ts, idx) => {
       const id = setTimeout(() => {
         if (!isRollingRef.current || !isDecelRef.current) return;
-        currentLocked = idx + 1;
-        pushSpinFrame(currentLocked, true);
-        if (currentLocked >= len && rollTimerRef.current) {
-          clearTimeout(rollTimerRef.current);
-          rollTimerRef.current = null;
-        }
+        const lockedCount = idx + 1;
+        const progress = Math.min(98, Math.round(68 + (lockedCount / Math.max(1, len)) * 30));
+        const maskedRoom = targetRoom.slice(0, lockedCount) + "0".repeat(Math.max(0, len - lockedCount));
+        broadcast({
+          stageState: "rolling",
+          drawPhase: "decelerating",
+          countdownValue: null,
+          isRolling: true,
+          isDecelerating: true,
+          rollingRoomNo: maskedRoom,
+          lockedCount,
+          rollProgress: progress,
+          lastAction: "LOCK_CHAR",
+        });
       }, ts);
       seqTimersRef.current.push(id);
     });
 
     const suspenseId = setTimeout(() => {
       if (!isRollingRef.current || !isDecelRef.current) return;
-      if (rollTimerRef.current) {
-        clearTimeout(rollTimerRef.current);
-        rollTimerRef.current = null;
-      }
+      drawPhaseRef.current = "suspense";
+      setDrawPhase("suspense");
       broadcast({
         stageState: "rolling",
         drawPhase: "suspense",
@@ -540,6 +507,8 @@ export default function OperatorPage() {
       clearAllDrawTimers();
       isRollingRef.current = false;
       isDecelRef.current = false;
+      drawPhaseRef.current = "winner";
+      setDrawPhase("winner");
       setIsRolling(false);
       setIsDecelerating(false);
       setPendingWinner(chosen);
@@ -570,40 +539,34 @@ export default function OperatorPage() {
     }
     clearAllDrawTimers();
 
-    const cfg = DURATION_CONFIG[drawDurationMode];
     isRollingRef.current = true;
     isDecelRef.current = false;
+    drawPhaseRef.current = "countdown";
+    setDrawPhase("countdown");
     setIsRolling(true);
     setIsDecelerating(false);
     setPendingWinner(null);
     setWinnerConfirmed(false);
     setStageState("rolling");
 
-    const beginFastRoll = () => {
+    const roomPool = eligibleRooms.map((r) => r.roomNo);
+
+    const beginManualSpin = () => {
       if (!isRollingRef.current || isDecelRef.current) return;
-      const rollStart = Date.now();
-      let first = true;
-      const fastLoop = () => {
-        if (!isRollingRef.current || isDecelRef.current) return;
-        const pick = eligibleRooms[Math.floor(Math.random() * eligibleRooms.length)];
-        const elapsed = Date.now() - rollStart;
-        const progress = Math.min(66, Math.round(10 + (elapsed / cfg.rollMs) * 56));
-        broadcast({
-          stageState: "rolling",
-          drawPhase: "rolling",
-          countdownValue: null,
-          isRolling: true,
-          isDecelerating: false,
-          rollingRoomNo: pick.roomNo,
-          lockedCount: 0,
-          rollProgress: progress,
-          lastAction: first ? "ROLL_START" : "TICK",
-        });
-        first = false;
-        rollTimerRef.current = setTimeout(fastLoop, 55);
-      };
-      fastLoop();
-      autoStopRef.current = setTimeout(() => stopRollingAndReveal(), cfg.rollMs);
+      drawPhaseRef.current = "rolling";
+      setDrawPhase("rolling");
+      broadcast({
+        stageState: "rolling",
+        drawPhase: "rolling",
+        countdownValue: null,
+        isRolling: true,
+        isDecelerating: false,
+        rollingRoomNo: roomPool[0] || "0000",
+        roomPool,
+        lockedCount: 0,
+        rollProgress: 50,
+        lastAction: "ROLL_START",
+      });
     };
 
     let count = 3;
@@ -622,13 +585,13 @@ export default function OperatorPage() {
           lastAction: "COUNTDOWN",
         });
         count -= 1;
-        rollTimerRef.current = setTimeout(runCountdown, cfg.countdownStepMs);
+        rollTimerRef.current = setTimeout(runCountdown, COUNTDOWN_STEP_MS);
       } else {
-        beginFastRoll();
+        beginManualSpin();
       }
     };
     runCountdown();
-  }, [selectedPrize, eligibleRooms, broadcast, stopRollingAndReveal, drawDurationMode, clearAllDrawTimers, showToast]);
+  }, [selectedPrize, eligibleRooms, broadcast, clearAllDrawTimers, showToast]);
 
   const confirmWinner = () => {
     if (!pendingWinner || winnerConfirmed || !selectedPrize) return;
@@ -1045,22 +1008,23 @@ export default function OperatorPage() {
               <section className="rounded-2xl bg-[#0d121d] border border-slate-800 p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <h2 className="text-sm font-bold text-white">Stage Controls</h2>
-                  <div className="flex items-center gap-1 rounded-xl bg-slate-950 border border-slate-800 p-1" role="group" aria-label="Draw duration">
-                    {(Object.keys(DURATION_CONFIG) as DrawDurationMode[]).map((mode) => (
-                      <button
-                        key={mode}
-                        type="button"
-                        onClick={() => setDrawDurationMode(mode)}
-                        className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold transition ${
-                          drawDurationMode === mode
-                            ? "bg-slate-700 text-white"
-                            : "text-slate-300 hover:text-white"
-                        }`}
-                      >
-                        {DURATION_CONFIG[mode].label}
-                      </button>
-                    ))}
-                  </div>
+                  <span
+                    className={`px-3 py-1 rounded-lg border text-xs font-semibold ${
+                      drawPhase === "rolling"
+                        ? "bg-rose-500/15 border-rose-500/40 text-rose-200"
+                        : drawPhase === "decelerating" || drawPhase === "suspense"
+                        ? "bg-amber-500/15 border-amber-500/40 text-amber-200"
+                        : "bg-slate-950 border-slate-800 text-slate-300"
+                    }`}
+                  >
+                    {drawPhase === "countdown"
+                      ? "Countdown..."
+                      : drawPhase === "rolling"
+                      ? "Spinning · Ready to Stop"
+                      : drawPhase === "decelerating" || drawPhase === "suspense"
+                      ? "Locking Winner..."
+                      : "Manual Stop"}
+                  </span>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -1075,24 +1039,36 @@ export default function OperatorPage() {
                   <button
                     type="button"
                     onClick={triggerShowcase}
-                    className="min-h-[56px] px-4 rounded-2xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-sm font-bold text-white flex items-center justify-center gap-2 transition"
+                    disabled={isRolling}
+                    className="min-h-[56px] px-4 rounded-2xl bg-slate-900 hover:bg-slate-800 disabled:opacity-45 border border-slate-700 text-sm font-bold text-white flex items-center justify-center gap-2 transition"
                   >
                     <Monitor className="w-5 h-5" aria-hidden="true" />
                     Show Prize
                   </button>
                   <button
                     type="button"
+                    disabled={drawPhase === "countdown" || drawPhase === "decelerating" || drawPhase === "suspense"}
                     onClick={() =>
-                      isRolling && !isDecelerating ? stopRollingAndReveal() : !isRolling && startRolling()
+                      drawPhase === "rolling" ? stopRollingAndReveal() : !isRolling && startRolling()
                     }
-                    className="min-h-[56px] px-4 rounded-2xl bg-white hover:bg-slate-200 active:scale-[0.99] text-slate-950 text-sm font-extrabold flex items-center justify-center gap-2 transition"
+                    className={`min-h-[56px] px-4 rounded-2xl text-sm font-extrabold flex items-center justify-center gap-2 transition active:scale-[0.99] disabled:opacity-60 ${
+                      drawPhase === "rolling"
+                        ? "bg-rose-500 hover:bg-rose-400 text-white"
+                        : "bg-white hover:bg-slate-200 text-slate-950"
+                    }`}
                   >
-                    {isRolling ? (
-                      <Square className="w-5 h-5" aria-hidden="true" />
+                    {drawPhase === "rolling" ? (
+                      <Square className="w-5 h-5 fill-current" aria-hidden="true" />
                     ) : (
                       <Play className="w-5 h-5" aria-hidden="true" />
                     )}
-                    {isRolling ? "Stop" : "Start Draw"}
+                    {drawPhase === "rolling"
+                      ? "STOP"
+                      : drawPhase === "countdown"
+                      ? "Starting..."
+                      : drawPhase === "decelerating" || drawPhase === "suspense"
+                      ? "Locking..."
+                      : "Start Draw"}
                   </button>
                 </div>
 

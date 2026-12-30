@@ -28,6 +28,7 @@ export interface SyncedDrawState {
   isRolling: boolean;
   isDecelerating: boolean;
   rollingRoomNo: string;
+  roomPool?: string[];
   lockedCount: number;
   rollProgress: number;
   pendingWinner: RoomEntry | null;
@@ -39,6 +40,7 @@ export interface SyncedDrawState {
     | "SHOWCASE"
     | "COUNTDOWN"
     | "ROLL_START"
+    | "DECEL_START"
     | "LOCK_CHAR"
     | "SUSPENSE"
     | "WINNER"
@@ -86,19 +88,34 @@ export function clearOperatorState() {
   }
 }
 
+let publishChannel: BroadcastChannel | null = null;
+
+function getPublishChannel(): BroadcastChannel | null {
+  if (typeof window === "undefined" || typeof BroadcastChannel === "undefined") return null;
+  if (!publishChannel) {
+    try {
+      publishChannel = new BroadcastChannel(CHANNEL_NAME);
+    } catch {
+      publishChannel = null;
+    }
+  }
+  return publishChannel;
+}
+
 export function publishStageState(snapshot: SyncedDrawState) {
   if (typeof window === "undefined") return;
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
+    const ch = getPublishChannel();
+    if (ch) ch.postMessage(snapshot);
   } catch {
-    // ignore storage quota issues (BroadcastChannel still delivers live update)
+    publishChannel = null;
   }
   try {
-    const ch = new BroadcastChannel(CHANNEL_NAME);
-    ch.postMessage(snapshot);
-    ch.close();
+    const { roomPool: _omitPool, ...persistedSnapshot } = snapshot;
+    void _omitPool;
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(persistedSnapshot));
   } catch {
-    // fallback handled by storage event
+    // ignore storage quota issues (BroadcastChannel already delivered live update)
   }
 }
 
