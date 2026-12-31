@@ -6,11 +6,11 @@ services:
     # Open stage screens keep connections alive; saves are atomic, so a short wait is safe
     stop_grace_period: 5s
     ports:
-      - "3002:3002"
+      - "3001:3001"
     environment:
       OPERATOR_PIN_HASH: ${OPERATOR_PIN_HASH:?}
       AUTH_SECRET: ${AUTH_SECRET:?}
-      # Empty = automatic: secure cookie on HTTPS, normal cookie on http://IP:3002
+      # Empty = automatic: secure cookie on HTTPS, normal cookie on http://IP:3001
       COOKIE_SECURE: ${COOKIE_SECURE:-}
     volumes:
       - draw-data:/app/data

@@ -51,13 +51,13 @@ npm run start
 - Buka `/operator` di **satu tab saja**. Dua tab atau dua laptop bisa saling menimpa data.
 - Cek penyimpanan: `node scripts/test-server-state.mjs`
 
-## Deploy ke Coolify (Docker Compose, port 3002)
+## Deploy ke Coolify (Docker Compose, port 3001)
 
 1. Buat aplikasi dari repo ini, pilih build pack **Docker Compose**, file `/docker-compose.yml`.
 2. Isi environment variable `OPERATOR_PIN_HASH` dan `AUTH_SECRET` (nilai yang sama dengan `.env.local`). Kosongkan `COOKIE_SECURE`.
-3. Deploy, lalu buka `http://IP-SERVER:3002/operator` dan `http://IP-SERVER:3002/stage`. Jika memakai domain, isi **Port** 3002 di menu Domains; pengunjung tetap membuka `https://domain-anda` tanpa port.
+3. Deploy, lalu buka `http://IP-SERVER:3001/operator` dan `http://IP-SERVER:3001/stage`. Jika memakai domain, isi **Port** 3001 di menu Domains; pengunjung tetap membuka `https://domain-anda` tanpa port.
 
 - Data tersimpan di volume `draw-data` dan tetap ada saat redeploy. **Jangan hapus volume ini.**
 - Jalankan **satu container saja**, karena sinkronisasi layar ada di memori server.
-- Data Coolify dan data lokal (`npm run start`, port 3001) **terpisah**. Pilih satu server untuk acara.
+- Data Coolify dan data lokal (`npm run start` di laptop) **terpisah**. Pilih satu server untuk acara.
 - Jangan deploy saat undian berjalan: layar terputus sampai container baru siap.

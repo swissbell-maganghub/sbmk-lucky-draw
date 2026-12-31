@@ -17,7 +17,7 @@ COPY --from=build --chown=node:node /app/public ./public
 # A new named volume copies this owner, so the node user can write the database
 RUN mkdir data && chown node:node data
 USER node
-EXPOSE 3002
+EXPOSE 3001
 HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
-  CMD ["node", "-e", "fetch('http://127.0.0.1:3002/api/stage/snapshot').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
-CMD ["node", "node_modules/next/dist/bin/next", "start", "-H", "0.0.0.0", "-p", "3002"]
+  CMD ["node", "-e", "fetch('http://127.0.0.1:3001/api/stage/snapshot').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+CMD ["node", "node_modules/next/dist/bin/next", "start", "-H", "0.0.0.0", "-p", "3001"]
