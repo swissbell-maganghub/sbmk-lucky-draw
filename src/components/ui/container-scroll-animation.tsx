@@ -36,7 +36,7 @@ export const ContainerScroll = ({
 
   return (
     <div
-      className="min-h-[38rem] md:h-[54rem] flex items-center justify-center relative px-2 py-10 md:p-12"
+      className="min-h-[34rem] md:min-h-[46rem] lg:min-h-[50rem] flex items-center justify-center relative px-3 py-8 md:px-10 md:py-12"
       ref={containerRef}
     >
       <div
@@ -89,7 +89,7 @@ export const Card = ({
         rotateX: rotate,
         scale,
       }}
-      className="silver-parallax-bezel max-w-5xl -mt-4 md:-mt-6 mx-auto h-auto md:h-[34rem] w-full p-2 md:p-3.5 rounded-[30px] will-change-transform"
+      className="silver-parallax-bezel max-w-5xl -mt-4 md:-mt-6 mx-auto h-auto md:min-h-[30rem] lg:min-h-[34rem] w-full p-2 md:p-3 rounded-[28px] will-change-transform"
     >
       <div className="h-full w-full overflow-hidden rounded-[22px] border border-white/80 shadow-[inset_0_1px_0_rgba(255,255,255,0.9)]">
         {children}

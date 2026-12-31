@@ -29,6 +29,7 @@ import {
   INITIAL_PRIZES,
   PRIZE_SESSIONS,
   SAMPLE_ROOMS,
+  splitPrizeName,
   type ExclusionRule,
   type PrizeItem,
   type PrizeSession,
@@ -46,10 +47,16 @@ import {
 import { parseRoomFile, type ParsedRoomImport } from "@/lib/room-import";
 import {
   clearOperatorState,
+  fetchStageSnapshot,
   loadOperatorState,
   publishStageState,
   saveOperatorState,
+  COUNTDOWN_STEP_MS,
+  GET_READY_MS,
+  LOCK_SPAN_MS,
+  REVEAL_AT_MS,
   type DrawPhase,
+  type SyncedDrawState,
 } from "@/lib/draw-sync";
 import { PrizeManagerModal } from "@/components/operator/PrizeManagerModal";
 import { ImportPreviewModal } from "@/components/operator/ImportPreviewModal";
@@ -57,9 +64,9 @@ import { ExclusionRulesPanel } from "@/components/operator/ExclusionRulesPanel";
 import { RoomEditModal } from "@/components/operator/RoomEditModal";
 import { sfx } from "@/lib/sfx";
 
-const COUNTDOWN_STEP_MS = 1000;
-const CRASH_AT_MS = 4275;
-const LOCK_SPAN_MS = 3200;
+const MUTED_STORAGE_KEY = "beyond-2027-stage-muted";
+/** Room drawn at STOP, kept so a refresh before the reveal still shows the same winner. */
+const DRAWN_ROOM_KEY = "beyond-2027-drawn-room";
 
 type OperatorTab = "draw" | "prizes" | "rooms";
 type RoomFilterTab = "ALL" | RoomStatus;
@@ -108,14 +115,22 @@ export default function OperatorPage() {
   const [editingRoom, setEditingRoom] = useState<RoomEntry | null>(null);
   const [confirmRemoveWinner, setConfirmRemoveWinner] = useState<string | null>(null);
   const [syncStatus, setSyncStatus] = useState<"saved" | "saving" | "local">("saved");
+  const [liveScreens, setLiveScreens] = useState<number | null>(null);
+  const [liveSyncOk, setLiveSyncOk] = useState(true);
   const [parsedImport, setParsedImport] = useState<ParsedRoomImport | null>(null);
   const [importing, setImporting] = useState(false);
 
+  // Ref so timers of a draw in progress never publish an outdated mute state
+  const mutedRef = useRef(false);
+  const mountedRef = useRef(true);
   const rollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const seqTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
   const isRollingRef = useRef(false);
   const isDecelRef = useRef(false);
   const drawPhaseRef = useRef<DrawPhase>("idle");
+  const readyAtRef = useRef(0);
+  const startCountdownRef = useRef<() => void>(() => {});
+  const resumeRef = useRef<"spin" | "winner" | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const clearAllDrawTimers = useCallback(() => {
@@ -166,7 +181,7 @@ export default function OperatorPage() {
 
   const broadcast = useCallback(
     (overrides: Partial<Parameters<typeof publishStageState>[0]> = {}) => {
-      publishStageState({
+      void publishStageState({
         stageState,
         drawPhase: drawPhaseRef.current,
         countdownValue: null,
@@ -184,8 +199,14 @@ export default function OperatorPage() {
         winnerConfirmed,
         winners,
         eventStamp: Date.now(),
-        muted,
+        muted: mutedRef.current,
         ...overrides,
+      }).then((res) => {
+        if (!mountedRef.current) return;
+        setLiveSyncOk(res.ok);
+        if (typeof res.subscribers === "number") {
+          setLiveScreens(res.subscribers);
+        }
       });
     },
     [
@@ -200,12 +221,13 @@ export default function OperatorPage() {
       pendingWinner,
       winnerConfirmed,
       winners,
-      muted,
     ]
   );
 
   useEffect(() => {
     let active = true;
+    mutedRef.current = localStorage.getItem(MUTED_STORAGE_KEY) === "1";
+    setMuted(mutedRef.current);
 
     const hydrateFrom = (saved: ReturnType<typeof loadOperatorState>) => {
       if (!saved) return;
@@ -237,13 +259,38 @@ export default function OperatorPage() {
       setWinnerConfirmed(saved.stageState === "rolling" ? false : Boolean(saved.winnerConfirmed));
     };
 
+    // Refreshed in the middle of a draw: pick up where the stage is instead of cancelling it
+    const resumeDraw = (live: SyncedDrawState | null | undefined) => {
+      if (live?.stageState !== "rolling") return;
+      const drawnRoom = localStorage.getItem(DRAWN_ROOM_KEY);
+      const isLocking = live.drawPhase === "decelerating" || live.drawPhase === "suspense";
+      if (isLocking && drawnRoom) {
+        resumeRef.current = "winner";
+        drawPhaseRef.current = "winner";
+        setPendingWinner({ roomNo: drawnRoom, status: "ELIGIBLE" });
+        setWinnerConfirmed(false);
+        setStageState("winner");
+      } else {
+        const isReady = live.drawPhase === "ready";
+        resumeRef.current = isReady || live.drawPhase === "rolling" ? null : "spin";
+        isRollingRef.current = true;
+        drawPhaseRef.current = isReady ? "ready" : "rolling";
+        setIsRolling(true);
+        setStageState("rolling");
+      }
+      setDrawPhase(drawPhaseRef.current);
+    };
+
     (async () => {
+      const livePromise = fetchStageSnapshot();
       try {
         const res = await fetch("/api/state", { cache: "no-store" });
         if (res.ok) {
           const data = (await res.json()) as { state?: ReturnType<typeof loadOperatorState> };
+          const live = await livePromise;
           if (active && data.state) {
             hydrateFrom(data.state);
+            resumeDraw(live?.snapshot);
             setSyncStatus("saved");
             setStateHydrated(true);
             return;
@@ -253,8 +300,10 @@ export default function OperatorPage() {
         // fallback to localStorage below
       }
 
+      const live = await livePromise;
       if (!active) return;
       hydrateFrom(loadOperatorState());
+      resumeDraw(live?.snapshot);
       setStateHydrated(true);
     })();
 
@@ -309,10 +358,46 @@ export default function OperatorPage() {
   ]);
 
   useEffect(() => {
+    if (!stateHydrated || !resumeRef.current) return;
+    const resume = resumeRef.current;
+    resumeRef.current = null;
+    if (resume === "winner") {
+      broadcast({ lastAction: "WINNER" });
+      return;
+    }
+    const roomPool = eligibleRooms.map((r) => r.roomNo);
+    broadcast({
+      rollingRoomNo: roomPool[0] || "0000",
+      roomPool,
+      rollProgress: 50,
+      lastAction: "ROLL_START",
+    });
+  }, [stateHydrated, broadcast, eligibleRooms]);
+
+  useEffect(() => {
     if (stateHydrated && !isRolling) {
       broadcast();
     }
   }, [stateHydrated, isRolling, broadcast]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const refreshLiveCount = () => {
+      if (document.visibilityState !== "visible") return;
+      void fetchStageSnapshot().then((res) => {
+        if (!mountedRef.current || !res) return;
+        if (typeof res.subscribers === "number") {
+          setLiveScreens(res.subscribers);
+        }
+      });
+    };
+    refreshLiveCount();
+    const timer = setInterval(refreshLiveCount, 10_000);
+    return () => {
+      mountedRef.current = false;
+      clearInterval(timer);
+    };
+  }, []);
 
   const handleLogout = async () => {
     clearAllDrawTimers();
@@ -349,7 +434,7 @@ export default function OperatorPage() {
     setWinnerConfirmed(false);
     setConfirmReset(false);
     clearOperatorState();
-    publishStageState({
+    void publishStageState({
       stageState: "standby",
       drawPhase: "idle",
       countdownValue: null,
@@ -367,8 +452,14 @@ export default function OperatorPage() {
       winnerConfirmed: false,
       winners: [],
       eventStamp: Date.now(),
-      muted,
+      muted: mutedRef.current,
       lastAction: "RESET",
+    }).then((res) => {
+      if (!mountedRef.current) return;
+      setLiveSyncOk(res.ok);
+      if (typeof res.subscribers === "number") {
+        setLiveScreens(res.subscribers);
+      }
     });
     showToast("Data reset to defaults.");
   };
@@ -443,6 +534,7 @@ export default function OperatorPage() {
     setIsDecelerating(true);
 
     const targetRoom = chosen.roomNo;
+    localStorage.setItem(DRAWN_ROOM_KEY, targetRoom);
     const len = targetRoom.length;
 
     const lockTimes: number[] = [];
@@ -524,30 +616,63 @@ export default function OperatorPage() {
         winnerConfirmed: false,
         lastAction: "WINNER",
       });
-    }, CRASH_AT_MS);
+    }, REVEAL_AT_MS);
     seqTimersRef.current.push(revealId);
   }, [eligibleRooms, broadcast, clearAllDrawTimers, showToast]);
 
-  const startRolling = useCallback(() => {
+  const canDraw = useCallback(() => {
     if (!selectedPrize || selectedPrize.remaining <= 0) {
       showToast("This prize quota is depleted.", "error");
-      return;
+      return false;
     }
     if (eligibleRooms.length === 0) {
       showToast("No eligible rooms remaining.", "error");
-      return;
+      return false;
     }
+    return true;
+  }, [selectedPrize, eligibleRooms, showToast]);
+
+  /** Start Draw: GET READY with a loading bar; 3-2-1 follows by itself when the bar is full.
+   *  After an operator refresh it waits for a click instead, so opening the page never starts a draw. */
+  const showGetReady = useCallback(() => {
+    if (!canDraw()) return;
     clearAllDrawTimers();
+    localStorage.removeItem(DRAWN_ROOM_KEY);
 
     isRollingRef.current = true;
     isDecelRef.current = false;
-    drawPhaseRef.current = "countdown";
-    setDrawPhase("countdown");
+    drawPhaseRef.current = "ready";
+    readyAtRef.current = Date.now();
+    setDrawPhase("ready");
     setIsRolling(true);
     setIsDecelerating(false);
     setPendingWinner(null);
     setWinnerConfirmed(false);
     setStageState("rolling");
+    broadcast({
+      stageState: "rolling",
+      drawPhase: "ready",
+      countdownValue: null,
+      isRolling: true,
+      isDecelerating: false,
+      rollingRoomNo: "----",
+      lockedCount: 0,
+      rollProgress: 0,
+      pendingWinner: null,
+      winnerConfirmed: false,
+      lastAction: "GET_READY",
+    });
+    rollTimerRef.current = setTimeout(() => startCountdownRef.current(), GET_READY_MS);
+  }, [canDraw, broadcast, clearAllDrawTimers]);
+
+  /** Bar full, or an optional second click to start sooner: 3-2-1, then the spin. */
+  const startCountdown = useCallback(() => {
+    // An accidental double-click must not skip GET READY
+    if (drawPhaseRef.current !== "ready" || Date.now() - readyAtRef.current < 600) return;
+    if (!canDraw()) return;
+    clearAllDrawTimers();
+    drawPhaseRef.current = "countdown";
+    setDrawPhase("countdown");
 
     const roomPool = eligibleRooms.map((r) => r.roomNo);
 
@@ -591,7 +716,35 @@ export default function OperatorPage() {
       }
     };
     runCountdown();
-  }, [selectedPrize, eligibleRooms, broadcast, clearAllDrawTimers, showToast]);
+  }, [canDraw, eligibleRooms, broadcast, clearAllDrawTimers]);
+  startCountdownRef.current = startCountdown;
+
+  /** The main draw button: Start Draw → (Start 3-2-1 Now) → STOP. */
+  const mainDrawAction = () => {
+    if (drawPhase === "rolling") stopRollingAndReveal();
+    else if (drawPhase === "ready") startCountdown();
+    else if (!isRolling) showGetReady();
+  };
+
+  // Space bar = main draw button, on the Draw tab only
+  const onSpaceRef = useRef<() => boolean>(() => false);
+  onSpaceRef.current = () => {
+    if (activeTab !== "draw" || prizeModalOpen || editingRoom || parsedImport) return false;
+    // One press too many after STOP must not throw away the winner on screen
+    if (pendingWinner && !winnerConfirmed) showToast("Confirm or forfeit this winner first.", "error");
+    else mainDrawAction();
+    return true;
+  };
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== "Space" || e.ctrlKey || e.altKey || e.metaKey) return;
+      if ((e.target as HTMLElement).closest?.("input, textarea, select, [contenteditable]")) return;
+      // preventDefault: no page scroll, and no click on whichever button was used last (e.g. Standby)
+      if (e.repeat || onSpaceRef.current()) e.preventDefault();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const confirmWinner = () => {
     if (!pendingWinner || winnerConfirmed || !selectedPrize) return;
@@ -631,10 +784,10 @@ export default function OperatorPage() {
       winners
     );
     setRooms(nextRooms);
-    sfx.playDisqualify();
+    if (!mutedRef.current) sfx.playDisqualify();
     showToast(`Room ${targetNo} forfeited.`);
     setPendingWinner(null);
-    setTimeout(() => startRolling(), 200);
+    setTimeout(() => showGetReady(), 200);
   };
 
   const handleSavePrize = (prize: PrizeItem) => {
@@ -810,11 +963,23 @@ export default function OperatorPage() {
             <span className="hidden sm:inline-block h-5 w-px bg-slate-800" aria-hidden="true" />
             <div>
               <h1 className="text-base sm:text-lg font-bold text-white leading-tight">Operator</h1>
-              <p className="text-xs text-slate-300">
-                {STAGE_LABEL[stageState]} •{" "}
+              <p className="text-xs text-slate-300 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                <span>{STAGE_LABEL[stageState]}</span>
+                <span aria-hidden="true">•</span>
                 <span className={syncStatus === "saved" ? "text-emerald-300" : "text-slate-400"}>
                   {syncStatus === "saving" ? "Saving..." : syncStatus === "saved" ? "Saved to server" : "Local"}
                 </span>
+                <span aria-hidden="true">•</span>
+                {!liveSyncOk ? (
+                  <span className="text-rose-300 font-semibold">Stage sync error</span>
+                ) : liveScreens !== null && liveScreens > 0 ? (
+                  <span className="inline-flex items-center gap-1 text-emerald-300 font-semibold">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" aria-hidden="true" />
+                    {liveScreens} {liveScreens === 1 ? "screen" : "screens"} live
+                  </span>
+                ) : (
+                  <span className="text-amber-300">No stage connected</span>
+                )}
               </p>
             </div>
           </div>
@@ -823,10 +988,12 @@ export default function OperatorPage() {
             <button
               type="button"
               onClick={() => {
-                const next = !muted;
-                sfx.setMuted(next);
+                // Only the public screens play music; the operator just sends the state
+                const next = !mutedRef.current;
+                mutedRef.current = next;
                 setMuted(next);
-                broadcast({ muted: next, lastAction: "AUDIO" });
+                localStorage.setItem(MUTED_STORAGE_KEY, next ? "1" : "0");
+                broadcast({ lastAction: "AUDIO" });
               }}
               aria-label={muted ? "Unmute sound" : "Mute sound"}
               className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 flex items-center justify-center gap-1.5 transition"
@@ -1017,7 +1184,9 @@ export default function OperatorPage() {
                         : "bg-slate-950 border-slate-800 text-slate-300"
                     }`}
                   >
-                    {drawPhase === "countdown"
+                    {drawPhase === "ready"
+                      ? "Get Ready · Click to start now"
+                      : drawPhase === "countdown"
                       ? "Countdown..."
                       : drawPhase === "rolling"
                       ? "Spinning · Ready to Stop"
@@ -1048,12 +1217,12 @@ export default function OperatorPage() {
                   <button
                     type="button"
                     disabled={drawPhase === "countdown" || drawPhase === "decelerating" || drawPhase === "suspense"}
-                    onClick={() =>
-                      drawPhase === "rolling" ? stopRollingAndReveal() : !isRolling && startRolling()
-                    }
+                    onClick={mainDrawAction}
                     className={`min-h-[56px] px-4 rounded-2xl text-sm font-extrabold flex items-center justify-center gap-2 transition active:scale-[0.99] disabled:opacity-60 ${
                       drawPhase === "rolling"
                         ? "bg-rose-500 hover:bg-rose-400 text-white"
+                        : drawPhase === "ready"
+                        ? "bg-emerald-400 hover:bg-emerald-300 text-slate-950"
                         : "bg-white hover:bg-slate-200 text-slate-950"
                     }`}
                   >
@@ -1064,11 +1233,18 @@ export default function OperatorPage() {
                     )}
                     {drawPhase === "rolling"
                       ? "STOP"
+                      : drawPhase === "ready"
+                      ? "Start 3-2-1 Now"
                       : drawPhase === "countdown"
                       ? "Starting..."
                       : drawPhase === "decelerating" || drawPhase === "suspense"
                       ? "Locking..."
                       : "Start Draw"}
+                    {(drawPhase === "rolling" || drawPhase === "ready" || !isRolling) && (
+                      <kbd className="rounded-md border border-current px-1.5 py-0.5 font-sans text-[11px] font-bold opacity-70">
+                        SPACE
+                      </kbd>
+                    )}
                   </button>
                 </div>
 
@@ -1125,18 +1301,41 @@ export default function OperatorPage() {
                     {winners.map((w, idx) => {
                       const key = `${w.roomNo}-${w.time}`;
                       const confirming = confirmRemoveWinner === key;
+                      const wonPrize = prizes.find((p) => p.id === w.prizeId);
+                      const [wonTitle, wonBrand] = splitPrizeName(w.prizeName);
                       return (
                         <div
                           key={`${key}-${idx}`}
-                          className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between gap-2"
+                          className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 flex items-center gap-3"
                         >
-                          <div className="min-w-0">
-                            <div className="text-base font-extrabold text-white font-mono">
+                          <div className="w-16 h-16 shrink-0 rounded-lg bg-slate-900 border border-slate-700 p-1 overflow-hidden flex items-center justify-center">
+                            {wonPrize?.image ? (
+                              <img
+                                src={wonPrize.image}
+                                alt=""
+                                width={64}
+                                height={64}
+                                className="w-full h-full object-contain"
+                              />
+                            ) : (
+                              <Gift className="w-6 h-6 text-slate-300" aria-hidden="true" />
+                            )}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-lg leading-tight font-extrabold text-white font-mono">
                               {w.roomNo}
                             </div>
-                            <div className="text-xs text-slate-300 truncate">{w.prizeName}</div>
+                            <div className="text-sm font-semibold text-white leading-snug">{wonTitle}</div>
+                            <div className="text-xs text-slate-300">
+                              {[wonBrand, wonPrize && `Session ${wonPrize.session ?? 1}`].filter(Boolean).join(" · ")}
+                            </div>
+                            {wonPrize?.detail && (
+                              <div className="mt-1 text-xs text-slate-400 whitespace-pre-line [overflow-wrap:anywhere]">
+                                {wonPrize.detail}
+                              </div>
+                            )}
                           </div>
-                          <div className="flex items-center gap-2 shrink-0">
+                          <div className="flex flex-col items-end gap-2 shrink-0">
                             <span className="text-xs font-mono text-slate-400">{w.time}</span>
                             <button
                               type="button"

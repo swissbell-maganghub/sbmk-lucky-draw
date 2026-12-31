@@ -1,0 +1,19 @@
+# Run exactly one copy: live sync (SSE) is kept in the memory of this one server.
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    # Open stage screens keep connections alive; saves are atomic, so a short wait is safe
+    stop_grace_period: 5s
+    ports:
+      - "3002:3002"
+    environment:
+      OPERATOR_PIN_HASH: ${OPERATOR_PIN_HASH:?}
+      AUTH_SECRET: ${AUTH_SECRET:?}
+      # Empty = automatic: secure cookie on HTTPS, normal cookie on http://IP:3002
+      COOKIE_SECURE: ${COOKIE_SECURE:-}
+    volumes:
+      - draw-data:/app/data
+
+volumes:
+  draw-data:

@@ -1,346 +1,426 @@
-const AUDIO_FILES = {
-  bgmParty: "/audio/bgm-party.mp3",
-  countdownBeep: "/audio/countdown-beep.mp3",
-  spinTick: "/audio/spin-tick.mp3",
-  drumrollCrash: "/audio/drumroll-crash.mp3",
-  lockDing: "/audio/lock-ding.mp3",
-  winnerCheer: "/audio/winner-cheer.mp3",
-  crowdApplause: "/audio/crowd-applause.wav",
+import { LOCK_SPAN_MS, REVEAL_AT_MS } from "./draw-sync";
+
+const BGM_FILE = "/audio/bgm-party.mp3";
+const BGM_VOLUME = 0.28;
+const BGM_DUCKED = 0.03;
+
+// File names are case-sensitive on the Linux server.
+const SFX_FILES = {
+  countdown: "/audio/Countdown.wav",
+  wheel: "/audio/WheelSpin.mp3",
+  slowSpin: "/audio/slow-spin.mp3",
+  whoosh: "/audio/trantition.wav",
+  winner: "/audio/Winner.mp3",
+  crowd: "/audio/yeay-peaople.mp3",
 } as const;
 
-type AudioKey = keyof typeof AUDIO_FILES;
+type SfxKey = keyof typeof SFX_FILES;
+
+/** One sound at a time per channel: a new sound always replaces the previous one. */
+type Channel = "main" | "wheel" | "lock" | "crowd";
+
+/** A slice of a file. All times are in seconds. */
+interface Cut {
+  key: SfxKey;
+  from: number;
+  duration?: number;
+  gain: number;
+  fadeOut?: number;
+  rate?: number;
+  /** Repeat this region until the channel is stopped. */
+  loop?: [start: number, end: number];
+  /** Start this long after the channel is triggered. */
+  delay?: number;
+}
+
+interface Voice {
+  gain: GainNode;
+  sources: AudioBufferSourceNode[];
+}
+
+// Countdown.wav has its four hits (3, 2, 1, GO) at exactly 0, 1, 2 and 3 s.
+const COUNTDOWN_CUTS: Record<number, Cut> = {
+  3: { key: "countdown", from: 0, duration: 0.995, gain: 0.9 },
+  2: { key: "countdown", from: 1, duration: 0.995, gain: 0.9 },
+  1: { key: "countdown", from: 2, duration: 0.995, gain: 0.9 },
+};
+const GO_CUT: Cut = { key: "countdown", from: 3, duration: 3.5, gain: 0.8, fadeOut: 1.5 };
+// 3-2-1-GO as one recording on the audio clock, so no beat can slip when the page is busy
+const FULL_COUNTDOWN_CUTS: Cut[] = [
+  { key: "countdown", from: 0, duration: 3, gain: 0.9 },
+  { ...GO_CUT, delay: 3 },
+];
+
+// WheelSpin.mp3: fast ticks up to ~2 s, then it slows down. Loop only the fast part (cut between ticks).
+const SPIN_CUT: Cut = { key: "wheel", from: 0.07, gain: 1.3, loop: [1.456, 2.022] };
+// The wheel's own "stopped" ding.
+const LOCK_CUT: Cut = { key: "wheel", from: 9.198, duration: 0.145, gain: 0.9, fadeOut: 0.04 };
+
+// Clean single ticks inside slow-spin.mp3.
+const TICK_STARTS = [0.596, 0.728, 0.796, 0.872, 1.046];
+const FIRST_TICK_GAP = 0.056; // same pace as the spin loop
+const LAST_TICK_GAP = 0.36;
+
+const SHOWCASE_CUT: Cut = { key: "whoosh", from: 0.1, gain: 0.9 };
+const WHOOSH_PEAK = 1.325;
+const SUSPENSE_CUT: Cut = {
+  key: "whoosh",
+  // The whoosh peaks exactly when the winner appears
+  from: WHOOSH_PEAK - (REVEAL_AT_MS - LOCK_SPAN_MS) / 1000,
+  gain: 1.2,
+};
+
+// Opening titles: a quick whoosh per text swap, a hit when 2026 lands on 2027, then a
+// whoosh that peaks with a deep boom as the curtain splits.
+const INTRO_SPLIT_AT = 0.52; // seconds after the "open" label
+const INTRO_HIT_CUT: Cut = { key: "countdown", from: 0, duration: 0.9, gain: 0.7, fadeOut: 0.4, rate: 0.8 };
+const INTRO_OPEN_CUTS: Cut[] = [
+  { key: "whoosh", from: WHOOSH_PEAK - INTRO_SPLIT_AT, gain: 2.2 },
+  { key: "countdown", from: 3, duration: 3, gain: 1, fadeOut: 2, rate: 0.7, delay: INTRO_SPLIT_AT },
+];
+
+const GET_READY_CUT: Cut = { key: "whoosh", from: WHOOSH_PEAK - 0.4, gain: 2.2 };
+
+// Skip the pick-up so the first big hit lands on the reveal.
+const WINNER_CUT: Cut = { key: "winner", from: 0.262, gain: 1.5 };
+const WINNER_CROWD_CUT: Cut = { key: "crowd", from: 0.02, duration: 6.5, gain: 0.4, fadeOut: 2.5 };
+const CONFIRM_CROWD_CUT: Cut = { key: "crowd", from: 8.6, duration: 5.5, gain: 0.45, fadeOut: 2.5 };
+const WINNER_MUSIC_MS = 5600;
+
+/** Ticks that slow down smoothly and end on the last locked digit. */
+function buildSlowdownCuts(): Cut[] {
+  const span = LOCK_SPAN_MS / 1000;
+  const cuts: Cut[] = [];
+  let at = 0;
+  while (at < span - LAST_TICK_GAP / 2) {
+    cuts.push({
+      key: "slowSpin",
+      from: TICK_STARTS[cuts.length % TICK_STARTS.length],
+      duration: 0.052,
+      gain: 1.6,
+      fadeOut: 0.015,
+      delay: at,
+    });
+    at += FIRST_TICK_GAP * Math.pow(LAST_TICK_GAP / FIRST_TICK_GAP, at / span);
+  }
+  return cuts;
+}
 
 class SoundEngine {
   private ctx: AudioContext | null = null;
-  private cache = new Map<AudioKey, HTMLAudioElement>();
+  private master: GainNode | null = null;
+  private buffers = new Map<SfxKey, AudioBuffer>();
+  private voices = new Map<Channel, Voice>();
+  private triggerIds = new Map<Channel, number>();
   private bgmAudio: HTMLAudioElement | null = null;
   private bgmFadeTimer: ReturnType<typeof setInterval> | null = null;
-  private bgmTargetVolume = 0.28;
-  private spinAudio: HTMLAudioElement | null = null;
-  private spinFadeTimer: ReturnType<typeof setInterval> | null = null;
-  private activeSpinAudios = new Set<HTMLAudioElement>();
-  private activeOneShots = new Set<HTMLAudioElement>();
-  private pendingTimers = new Set<ReturnType<typeof setTimeout>>();
-  private drumrollAudio: HTMLAudioElement | null = null;
-  private preloaded = false;
+  private bgmReturnTimer: ReturnType<typeof setTimeout> | null = null;
+  private bgmTargetVolume = BGM_VOLUME;
+  private loading: Promise<unknown> | null = null;
+  /** The wheel should be spinning, even if sound is still loading or blocked. */
+  private spinWanted = false;
+  private countdownVoice: Voice | null = null;
   public muted = false;
 
-  private ensure() {
-    if (this.muted || typeof window === "undefined") return null;
+  private getCtx(): AudioContext | null {
+    if (typeof window === "undefined") return null;
     if (!this.ctx) {
       const AC =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (AC) this.ctx = new AC();
-    }
-    if (this.ctx && this.ctx.state === "suspended") {
-      this.ctx.resume().catch(() => {});
+      if (!AC) return null;
+      this.ctx = new AC({ latencyHint: "interactive" });
+      this.ctx.addEventListener("statechange", () => this.ensureSpin());
+      this.master = this.ctx.createGain();
+      this.master.gain.value = this.muted ? 0 : 1;
+      // Keeps layered sounds (winner music + crowd) from clipping
+      this.master.connect(this.ctx.createDynamicsCompressor()).connect(this.ctx.destination);
     }
     return this.ctx;
   }
 
-  private schedule(fn: () => void, delayMs: number) {
-    const id = setTimeout(() => {
-      this.pendingTimers.delete(id);
-      if (!this.muted) fn();
-    }, delayMs);
-    this.pendingTimers.add(id);
-  }
-
-  private clearPendingTimers() {
-    this.pendingTimers.forEach((id) => clearTimeout(id));
-    this.pendingTimers.clear();
-  }
-
-  private clearBgmFade() {
-    if (this.bgmFadeTimer) {
-      clearInterval(this.bgmFadeTimer);
-      this.bgmFadeTimer = null;
-    }
-  }
-
-  private stopAllOneShots() {
-    this.activeOneShots.forEach((audio) => {
-      audio.pause();
-      audio.currentTime = 0;
-    });
-    this.activeOneShots.clear();
-  }
-
   preload() {
-    if (this.preloaded || typeof window === "undefined") return;
-    this.preloaded = true;
-    (Object.keys(AUDIO_FILES) as AudioKey[]).forEach((key) => {
-      const audio = new Audio(AUDIO_FILES[key]);
-      audio.preload = "auto";
-      this.cache.set(key, audio);
-    });
+    const ctx = this.getCtx();
+    if (this.loading || !ctx) return;
+    this.loading = Promise.all((Object.keys(SFX_FILES) as SfxKey[]).map((key) =>
+      fetch(SFX_FILES[key])
+        .then((res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.arrayBuffer();
+        })
+        .then((data) => ctx.decodeAudioData(data))
+        .then((buffer) => {
+          this.buffers.set(key, buffer);
+          this.ensureSpin();
+        })
+        .catch((err) => console.error(`Failed to load sound ${SFX_FILES[key]}`, err))
+    ));
   }
 
+  /** Resolves once every sound is ready, or after maxWaitMs on a slow network. */
+  whenLoaded(maxWaitMs: number): Promise<unknown> {
+    this.preload();
+    return Promise.race([this.loading, new Promise((resolve) => setTimeout(resolve, maxWaitMs))]);
+  }
+
+  /** Browsers only allow sound after a click or key press on the page. */
   unlock() {
     this.preload();
-    if (this.muted) return;
-    this.ensure();
-    this.startBgm(this.bgmTargetVolume, true);
+    this.ctx?.resume().catch(() => {});
+    this.startBgm(this.bgmTargetVolume);
   }
 
+  /** Whether the browser lets us play now. While blocked, resume() stays pending, hence the timeout. */
+  canPlay(): Promise<boolean> {
+    const ctx = this.getCtx();
+    if (!ctx) return Promise.resolve(false);
+    return Promise.race([
+      ctx.resume().then(() => true, () => false),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 300)),
+    ]);
+  }
+
+  /** True while the browser blocks sound because nobody has clicked the page yet. */
+  isBlocked(): boolean {
+    return this.ctx?.state !== "running" || Boolean(this.bgmAudio?.paused);
+  }
+
+  /** Silences the output but keeps everything running, so unmuting mid-draw stays in sync. */
   setMuted(nextMuted: boolean) {
     this.muted = nextMuted;
-    this.clearBgmFade();
-    this.clearPendingTimers();
-
-    if (nextMuted) {
-      if (this.bgmAudio) {
-        this.bgmAudio.muted = true;
-        this.bgmAudio.pause();
-      }
-      this.stopTensionLoop(0);
-      this.stopDrumroll();
-      this.stopAllOneShots();
-      if (this.ctx && this.ctx.state === "running") {
-        this.ctx.suspend().catch(() => {});
-      }
-    } else {
-      this.ensure();
-      this.startBgm(this.bgmTargetVolume, true);
+    if (this.ctx && this.master) {
+      this.master.gain.setTargetAtTime(nextMuted ? 0 : 1, this.ctx.currentTime, 0.01);
     }
+    if (this.bgmAudio) this.bgmAudio.muted = nextMuted;
   }
 
-  startBgm(targetVolume = 0.28, immediate = false) {
-    this.bgmTargetVolume = Math.max(0, Math.min(1, targetVolume));
-    if (this.muted || typeof window === "undefined") return;
-    this.preload();
-
+  startBgm(volume = BGM_VOLUME) {
+    if (typeof window === "undefined") return;
     if (!this.bgmAudio) {
-      const cached = this.cache.get("bgmParty");
-      const audio = cached ? (cached.cloneNode(true) as HTMLAudioElement) : new Audio(AUDIO_FILES.bgmParty);
-      audio.loop = true;
-      audio.volume = this.bgmTargetVolume;
-      audio.muted = false;
-      audio.addEventListener("ended", () => {
-        if (!this.muted && this.bgmAudio === audio) {
-          audio.currentTime = 0;
-          audio.play().catch(() => {});
-        }
-      });
-      this.bgmAudio = audio;
-    } else {
-      this.bgmAudio.muted = false;
+      this.bgmAudio = new Audio(BGM_FILE);
+      this.bgmAudio.loop = true;
+      this.bgmAudio.volume = volume;
+      this.bgmAudio.muted = this.muted;
     }
-
-    if (immediate) {
-      this.clearBgmFade();
-      this.bgmAudio.volume = this.bgmTargetVolume;
-    } else {
-      this.fadeBgmTo(this.bgmTargetVolume, 250);
-    }
-
-    if (this.bgmAudio.paused) {
-      const p = this.bgmAudio.play();
-      if (p) p.catch(() => {});
-    }
+    this.fadeBgmTo(volume, 250);
+    if (this.bgmAudio.paused) this.bgmAudio.play().catch(() => {});
   }
 
-  fadeBgmTo(targetVolume: number, durationMs = 350) {
-    this.bgmTargetVolume = Math.max(0, Math.min(1, targetVolume));
-    if (!this.bgmAudio || this.muted) return;
-    this.clearBgmFade();
+  private fadeBgmTo(volume: number, durationMs: number) {
+    this.bgmTargetVolume = volume;
+    if (this.bgmFadeTimer) clearInterval(this.bgmFadeTimer);
+    this.bgmFadeTimer = null;
     const audio = this.bgmAudio;
-    const startVol = audio.volume;
-    const clamped = this.bgmTargetVolume;
-    if (durationMs <= 0) {
-      audio.volume = clamped;
-      return;
-    }
-    const steps = 10;
-    const stepMs = Math.max(16, Math.round(durationMs / steps));
+    if (!audio || audio.volume === volume) return;
+    const from = audio.volume;
+    const steps = 12;
     let i = 0;
     this.bgmFadeTimer = setInterval(() => {
-      if (this.muted) {
-        this.clearBgmFade();
-        return;
-      }
       i += 1;
-      audio.volume = startVol + (clamped - startVol) * (i / steps);
-      if (i >= steps) {
-        this.clearBgmFade();
+      audio.volume = Math.max(0, Math.min(1, from + (volume - from) * (i / steps)));
+      if (i >= steps && this.bgmFadeTimer) {
+        clearInterval(this.bgmFadeTimer);
+        this.bgmFadeTimer = null;
       }
-    }, stepMs);
+    }, durationMs / steps);
   }
 
-  private playFile(key: AudioKey, volume = 0.9, playbackRate = 1): HTMLAudioElement | null {
-    if (this.muted || typeof window === "undefined") return null;
-    try {
-      this.preload();
-      const base = this.cache.get(key);
-      const audio = base ? (base.cloneNode(true) as HTMLAudioElement) : new Audio(AUDIO_FILES[key]);
-      audio.currentTime = 0;
-      audio.volume = Math.max(0, Math.min(1, volume));
-      audio.playbackRate = playbackRate;
-      this.activeOneShots.add(audio);
-      const cleanup = () => {
-        this.activeOneShots.delete(audio);
-        if (this.drumrollAudio === audio) {
-          this.drumrollAudio = null;
-        }
-      };
-      audio.addEventListener("ended", cleanup, { once: true });
-      audio.addEventListener("error", cleanup, { once: true });
-      const p = audio.play();
-      if (p) p.catch(cleanup);
-      return audio;
-    } catch {
-      return null;
-    }
+  private cancelBgmReturn() {
+    if (this.bgmReturnTimer) clearTimeout(this.bgmReturnTimer);
+    this.bgmReturnTimer = null;
   }
 
-  playCountdownHit(step = 3) {
-    if (this.muted) return;
-    // On step 3 (start of a new draw), cleanly stop any previous winner/drumroll/spin audio
-    if (step === 3) {
-      this.clearPendingTimers();
-      this.stopTensionLoop(0);
-      this.stopDrumroll();
-      this.stopAllOneShots();
-    }
-    this.fadeBgmTo(0.04, 150);
-    const rate = step === 1 ? 1.18 : step === 2 ? 1.08 : 0.98;
-    this.playFile("countdownBeep", 0.85, rate);
-  }
-
-  startTensionLoop() {
-    if (this.muted || typeof window === "undefined") return;
-    this.fadeBgmTo(0.04, 180);
-    this.stopTensionLoop(0);
-    this.stopDrumroll();
-    try {
-      this.preload();
-      const base = this.cache.get("spinTick");
-      const audio = base ? (base.cloneNode(true) as HTMLAudioElement) : new Audio(AUDIO_FILES.spinTick);
-      audio.loop = true;
-      audio.currentTime = 0;
-      audio.volume = 0.88;
-      audio.playbackRate = 1.08;
-      this.spinAudio = audio;
-      this.activeSpinAudios.add(audio);
-      const p = audio.play();
-      if (p) p.catch(() => {});
-    } catch {
-      // ignore autoplay errors
-    }
-  }
-
-  stopTensionLoop(fadeMs = 0) {
-    if (this.spinFadeTimer) {
-      clearInterval(this.spinFadeTimer);
-      this.spinFadeTimer = null;
-    }
-
-    const targets = new Set<HTMLAudioElement>(this.activeSpinAudios);
-    if (this.spinAudio) targets.add(this.spinAudio);
-    this.spinAudio = null;
-
-    if (targets.size === 0) return;
-
-    if (fadeMs <= 0) {
-      targets.forEach((audio) => {
-        audio.pause();
-        audio.currentTime = 0;
-        this.activeSpinAudios.delete(audio);
-      });
+  private play(channel: Channel, cuts: Cut[]) {
+    this.stop(channel);
+    const ctx = this.getCtx();
+    if (!ctx) return;
+    if (ctx.state === "running") {
+      this.startVoice(ctx, channel, cuts);
       return;
     }
-
-    const startVols = Array.from(targets).map((a) => ({ audio: a, vol: a.volume }));
-    const steps = 8;
-    const stepMs = Math.max(16, Math.round(fadeMs / steps));
-    let i = 0;
-    this.spinFadeTimer = setInterval(() => {
-      i += 1;
-      const ratio = Math.max(0, 1 - i / steps);
-      startVols.forEach(({ audio, vol }) => {
-        audio.volume = vol * ratio;
-      });
-      if (i >= steps) {
-        if (this.spinFadeTimer) {
-          clearInterval(this.spinFadeTimer);
-          this.spinFadeTimer = null;
+    // Not unlocked yet: play only if unlocking succeeds right away, never pile up late sounds
+    const id = this.triggerIds.get(channel);
+    const askedAt = performance.now();
+    ctx
+      .resume()
+      .then(() => {
+        if (this.triggerIds.get(channel) === id && performance.now() - askedAt < 250) {
+          this.startVoice(ctx, channel, cuts);
         }
-        startVols.forEach(({ audio }) => {
-          audio.pause();
-          audio.currentTime = 0;
-          this.activeSpinAudios.delete(audio);
-        });
+      })
+      .catch(() => {});
+  }
+
+  private startVoice(ctx: AudioContext, channel: Channel, cuts: Cut[]) {
+    if (!this.master) return;
+    const voiceGain = ctx.createGain();
+    voiceGain.connect(this.master);
+    const voice: Voice = { gain: voiceGain, sources: [] };
+
+    cuts.forEach((cut) => {
+      const buffer = this.buffers.get(cut.key);
+      if (!buffer) return;
+      const source = ctx.createBufferSource();
+      const cutGain = ctx.createGain();
+      const rate = cut.rate ?? 1;
+      const start = ctx.currentTime + (cut.delay ?? 0);
+      source.buffer = buffer;
+      source.playbackRate.value = rate;
+      source.connect(cutGain).connect(voiceGain);
+      // Tiny fades at both edges so cuts never click
+      cutGain.gain.setValueAtTime(0, start);
+      cutGain.gain.linearRampToValueAtTime(cut.gain, start + 0.002);
+
+      if (cut.loop) {
+        source.loop = true;
+        [source.loopStart, source.loopEnd] = cut.loop;
+        source.start(start, cut.from);
+      } else {
+        const length = Math.min(cut.duration ?? Infinity, buffer.duration - cut.from);
+        const end = start + length / rate;
+        cutGain.gain.setValueAtTime(cut.gain, Math.max(start + 0.002, end - (cut.fadeOut ?? 0.01)));
+        cutGain.gain.linearRampToValueAtTime(0, end);
+        source.start(start, cut.from, length);
       }
-    }, stepMs);
+      voice.sources.push(source);
+    });
+
+    this.voices.set(channel, voice);
   }
 
-  private stopDrumroll() {
-    if (this.drumrollAudio) {
-      this.drumrollAudio.pause();
-      this.drumrollAudio.currentTime = 0;
-      this.activeOneShots.delete(this.drumrollAudio);
-      this.drumrollAudio = null;
+  private stop(channel: Channel, fadeSec = 0.015) {
+    this.triggerIds.set(channel, (this.triggerIds.get(channel) ?? 0) + 1);
+    const voice = this.voices.get(channel);
+    if (!voice || !this.ctx) return;
+    this.voices.delete(channel);
+    const now = this.ctx.currentTime;
+    voice.gain.gain.setValueAtTime(1, now);
+    voice.gain.gain.linearRampToValueAtTime(0, now + fadeSec);
+    voice.sources.forEach((source) => source.stop(now + fadeSec));
+  }
+
+  private ensureSpin() {
+    if (!this.spinWanted || this.voices.has("wheel") || !this.buffers.has("wheel")) return;
+    if (this.ctx?.state === "running") this.startVoice(this.ctx, "wheel", [SPIN_CUT]);
+  }
+
+  /** Match the sound to the current screen when there is no event to react to (page refresh, reconnect). */
+  syncTo(isRolling: boolean, isSpinning: boolean) {
+    if (isSpinning) {
+      this.spinWanted = true;
+      this.ensureSpin();
+    }
+    if (isRolling) {
+      this.fadeBgmTo(BGM_DUCKED, 150);
+    } else {
+      this.stopWheel();
+      // Leave the music alone while the winner music is about to hand back to it
+      if (this.bgmTargetVolume < 0.1 && !this.bgmReturnTimer) this.fadeBgmTo(BGM_VOLUME, 800);
     }
   }
 
-  playTick(_intensity = 0.5) {
-    void _intensity;
+  stopWheel() {
+    this.spinWanted = false;
+    this.stop("wheel");
   }
 
-  playLockImpact(stepIndex = 0) {
-    if (this.muted) return;
-    this.stopTensionLoop(0);
-    if (!this.drumrollAudio) {
-      this.fadeBgmTo(0.02, 160);
-      this.drumrollAudio = this.playFile("drumrollCrash", 0.9, 1.0);
-    }
-    const rate = Math.min(1.42, 0.94 + stepIndex * 0.07);
-    this.playFile("lockDing", 0.55, rate);
+  stopAll(fadeSec = 0.08) {
+    this.cancelBgmReturn();
+    this.spinWanted = false;
+    (["main", "wheel", "lock", "crowd"] as Channel[]).forEach((ch) => this.stop(ch, fadeSec));
   }
 
-  playShowcaseImpact() {
-    if (this.muted) return;
-    this.clearPendingTimers();
-    this.stopTensionLoop(0);
-    this.stopDrumroll();
+  playIntroSwap(index: number) {
+    this.fadeBgmTo(BGM_DUCKED, 150);
+    // Each swap is a little faster and higher than the one before
+    this.play("main", [{ key: "whoosh", from: WHOOSH_PEAK - 0.3, gain: 1.8, rate: 1.4 + index * 0.15 }]);
+  }
+
+  playIntroHit() {
+    this.play("lock", [INTRO_HIT_CUT]);
+  }
+
+  playIntroOpen() {
+    this.play("main", INTRO_OPEN_CUTS);
+    this.fadeBgmTo(BGM_VOLUME, 1800);
+  }
+
+  playShowcase() {
+    this.stopAll();
     this.fadeBgmTo(0.2, 220);
-    this.playFile("lockDing", 0.72, 0.95);
+    this.play("main", [SHOWCASE_CUT]);
   }
 
-  playSuspenseBeat() {
-    if (this.muted) return;
-    this.stopTensionLoop(0);
-    this.fadeBgmTo(0.02, 150);
-    if (!this.drumrollAudio) {
-      this.drumrollAudio = this.playFile("drumrollCrash", 0.92, 1.0);
+  playGetReady() {
+    this.stopAll();
+    this.fadeBgmTo(BGM_DUCKED, 150);
+    this.play("main", [GET_READY_CUT]);
+  }
+
+  playCountdown(step: number) {
+    const cut = COUNTDOWN_CUTS[step];
+    if (!cut) return;
+    this.fadeBgmTo(BGM_DUCKED, 150);
+    if (step === 3) {
+      this.stopAll();
+      this.play("main", FULL_COUNTDOWN_CUTS);
+      this.countdownVoice = this.voices.get("main") ?? null;
+    } else if (!this.isFullCountdownPlaying()) {
+      this.play("main", [cut]);
     }
   }
 
-  playWinnerFanfare() {
-    if (this.muted) return;
-    this.stopTensionLoop(0);
-    // Allow drumroll cymbal tail to finish naturally, but clear reference so next draw always replays it
-    this.drumrollAudio = null;
-    this.playFile("winnerCheer", 0.95, 1.0);
-    this.schedule(() => this.playFile("crowdApplause", 0.85, 1.0), 180);
-    this.schedule(() => this.fadeBgmTo(0.28, 800), 1400);
+  /** False if the recording never started (sound still blocked or loading) or was stopped. */
+  private isFullCountdownPlaying(): boolean {
+    return Boolean(this.countdownVoice?.sources.length) && this.voices.get("main") === this.countdownVoice;
+  }
+
+  startSpin() {
+    this.fadeBgmTo(BGM_DUCKED, 150);
+    if (!this.isFullCountdownPlaying()) this.play("main", [GO_CUT]);
+    this.countdownVoice = null;
+    this.stop("wheel");
+    this.spinWanted = true;
+    this.ensureSpin();
+  }
+
+  startSlowdown() {
+    this.stop("main", 0.3);
+    this.spinWanted = false;
+    this.play("wheel", buildSlowdownCuts());
+  }
+
+  playLock(index: number) {
+    this.play("lock", [{ ...LOCK_CUT, rate: 1 + Math.max(0, index) * 0.06 }]);
+  }
+
+  playSuspense() {
+    this.stopWheel();
+    this.fadeBgmTo(0, 150);
+    this.play("main", [SUSPENSE_CUT]);
+  }
+
+  playWinner() {
+    this.cancelBgmReturn();
+    this.stopWheel();
+    this.fadeBgmTo(BGM_DUCKED, 150);
+    this.play("main", [WINNER_CUT]);
+    this.play("crowd", [WINNER_CROWD_CUT]);
+    // Bring the party music back only after the winner music has finished
+    this.bgmReturnTimer = setTimeout(() => {
+      this.bgmReturnTimer = null;
+      this.fadeBgmTo(BGM_VOLUME, 1200);
+    }, WINNER_MUSIC_MS);
   }
 
   playConfirm() {
-    if (this.muted) return;
-    this.playFile("lockDing", 0.78, 1.15);
-    this.schedule(() => this.playFile("crowdApplause", 0.65, 1.0), 120);
+    this.play("crowd", [CONFIRM_CROWD_CUT]);
   }
 
   playDisqualify() {
-    this.clearPendingTimers();
-    this.stopTensionLoop(0);
-    this.stopDrumroll();
-    this.stopAllOneShots();
-    this.fadeBgmTo(0.2, 300);
-    const ctx = this.ensure();
-    if (!ctx) return;
+    const ctx = this.getCtx();
+    if (!ctx || !this.master) return;
+    ctx.resume().catch(() => {});
     const now = ctx.currentTime;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
@@ -349,18 +429,14 @@ class SoundEngine {
     osc.frequency.linearRampToValueAtTime(130, now + 0.28);
     gain.gain.setValueAtTime(0.12, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
+    osc.connect(gain).connect(this.master);
     osc.start(now);
     osc.stop(now + 0.32);
   }
 
   resetToStandby() {
-    this.stopTensionLoop(0);
-    this.stopDrumroll();
-    this.stopAllOneShots();
-    this.clearPendingTimers();
-    this.startBgm(0.28, false);
+    this.stopAll();
+    this.startBgm(BGM_VOLUME);
   }
 }
 

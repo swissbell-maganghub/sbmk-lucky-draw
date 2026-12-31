@@ -1,7 +1,22 @@
 import type { ExclusionRule, PrizeItem, RoomEntry, StageViewState, WinnerRecord } from "./data";
 
-export type DrawPhase = "idle" | "countdown" | "rolling" | "decelerating" | "suspense" | "winner";
+export type DrawPhase = "idle" | "ready" | "countdown" | "rolling" | "decelerating" | "suspense" | "winner";
+/** After STOP: digits lock over LOCK_SPAN_MS, then the winner shows at REVEAL_AT_MS. Sounds are cut to fit. */
+export const LOCK_SPAN_MS = 3200;
+export const REVEAL_AT_MS = 4275;
+/** Gap between 3, 2, 1 and the spin. */
+export const COUNTDOWN_STEP_MS = 1000;
+/** GET READY loading bar: when it is full, 3-2-1 starts by itself. */
+export const GET_READY_MS = 3000;
+
 export type DrawDurationMode = "standard" | "dramatic" | "finale";
+export type StageConnectionState = "connecting" | "live" | "reconnecting";
+
+export interface PublishStageResult {
+  ok: boolean;
+  subscribers?: number;
+  seq?: number;
+}
 
 export interface OperatorPersistedState {
   prizes: PrizeItem[];
@@ -35,9 +50,14 @@ export interface SyncedDrawState {
   winnerConfirmed: boolean;
   winners: WinnerRecord[];
   eventStamp: number;
+  seq?: number;
+  publisherId?: string;
+  /** Per-operator-tab counter; unlike seq, the server never rewrites it. */
+  publisherSeq?: number;
   muted?: boolean;
   lastAction?:
     | "SHOWCASE"
+    | "GET_READY"
     | "COUNTDOWN"
     | "ROLL_START"
     | "DECEL_START"
@@ -89,6 +109,33 @@ export function clearOperatorState() {
 }
 
 let publishChannel: BroadcastChannel | null = null;
+let localSeq = 0;
+let postQueue: Promise<unknown> = Promise.resolve();
+let tabPublisherId: string | null = null;
+
+const LIGHT_IMAGE_ACTIONS = new Set([
+  "GET_READY",
+  "COUNTDOWN",
+  "ROLL_START",
+  "DECEL_START",
+  "LOCK_CHAR",
+  "SUSPENSE",
+  "AUDIO",
+]);
+
+// Posts are queued in order, so retrying is safe; a lost event would skip a number or a sound
+const PUBLISH_RETRIES = 2;
+
+function getTabPublisherId(): string {
+  if (!tabPublisherId) {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      tabPublisherId = crypto.randomUUID();
+    } else {
+      tabPublisherId = `op-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    }
+  }
+  return tabPublisherId;
+}
 
 function getPublishChannel(): BroadcastChannel | null {
   if (typeof window === "undefined" || typeof BroadcastChannel === "undefined") return null;
@@ -102,21 +149,86 @@ function getPublishChannel(): BroadcastChannel | null {
   return publishChannel;
 }
 
-export function publishStageState(snapshot: SyncedDrawState) {
-  if (typeof window === "undefined") return;
+function buildNetworkSnapshot(snapshot: SyncedDrawState): SyncedDrawState {
+  const prize = snapshot.selectedPrize;
+  if (
+    prize &&
+    typeof prize.image === "string" &&
+    prize.image.startsWith("data:") &&
+    snapshot.lastAction &&
+    LIGHT_IMAGE_ACTIONS.has(snapshot.lastAction)
+  ) {
+    const { image: _omitDataUrl, ...lightPrize } = prize;
+    void _omitDataUrl;
+    return { ...snapshot, selectedPrize: lightPrize };
+  }
+  return snapshot;
+}
+
+async function postSnapshotToServer(
+  snapshot: SyncedDrawState,
+  retriesLeft: number
+): Promise<PublishStageResult> {
+  try {
+    const res = await fetch("/api/stage/publish", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ snapshot }),
+      cache: "no-store",
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!res.ok) {
+      if (retriesLeft > 0 && res.status >= 500) {
+        await new Promise((r) => setTimeout(r, 180));
+        return postSnapshotToServer(snapshot, retriesLeft - 1);
+      }
+      return { ok: false };
+    }
+    const data = (await res.json()) as { ok?: boolean; subscribers?: number; seq?: number };
+    return {
+      ok: Boolean(data.ok),
+      subscribers: typeof data.subscribers === "number" ? data.subscribers : undefined,
+      seq: typeof data.seq === "number" ? data.seq : undefined,
+    };
+  } catch {
+    if (retriesLeft > 0) {
+      await new Promise((r) => setTimeout(r, 180));
+      return postSnapshotToServer(snapshot, retriesLeft - 1);
+    }
+    return { ok: false };
+  }
+}
+
+export function publishStageState(snapshot: SyncedDrawState): Promise<PublishStageResult> {
+  if (typeof window === "undefined") return Promise.resolve({ ok: true });
+
+  localSeq += 1;
+  const taggedSnapshot: SyncedDrawState = {
+    ...snapshot,
+    seq: localSeq,
+    publisherSeq: localSeq,
+    publisherId: getTabPublisherId(),
+  };
+
   try {
     const ch = getPublishChannel();
-    if (ch) ch.postMessage(snapshot);
+    if (ch) ch.postMessage(taggedSnapshot);
   } catch {
     publishChannel = null;
   }
   try {
-    const { roomPool: _omitPool, ...persistedSnapshot } = snapshot;
+    const { roomPool: _omitPool, ...persistedSnapshot } = taggedSnapshot;
     void _omitPool;
     localStorage.setItem(STORAGE_KEY, JSON.stringify(persistedSnapshot));
   } catch {
     // ignore storage quota issues (BroadcastChannel already delivered live update)
   }
+
+  const networkSnapshot = buildNetworkSnapshot(taggedSnapshot);
+  // Post one at a time: the server drops packets that arrive out of order
+  const result = postQueue.then(() => postSnapshotToServer(networkSnapshot, PUBLISH_RETRIES));
+  postQueue = result;
+  return result;
 }
 
 export function loadStageSnapshot(): SyncedDrawState | null {
@@ -129,19 +241,85 @@ export function loadStageSnapshot(): SyncedDrawState | null {
   }
 }
 
-export function subscribeStageState(onUpdate: (snapshot: SyncedDrawState) => void) {
+export async function fetchStageSnapshot(): Promise<{
+  snapshot: SyncedDrawState | null;
+  subscribers: number | null;
+} | null> {
+  if (typeof window === "undefined") return null;
+  try {
+    const res = await fetch("/api/stage/snapshot", { cache: "no-store" });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      snapshot?: SyncedDrawState | null;
+      subscribers?: number;
+    };
+    return {
+      snapshot: data.snapshot ?? null,
+      subscribers: typeof data.subscribers === "number" ? data.subscribers : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function subscribeStageState(
+  onUpdate: (snapshot: SyncedDrawState) => void,
+  onConnectionChange?: (state: StageConnectionState) => void
+) {
   if (typeof window === "undefined") return () => {};
   let lastStamp = 0;
-  let lastKey = "";
+  let lastPublisherId: string | null = null;
+  const lastSeqByPublisher = new Map<string, number>();
+  let lastActionKey = "";
+  let lastVisualKey = "";
+  let hasDelivered = false;
+  let fallbackTimer: ReturnType<typeof setInterval> | null = null;
+  let disposed = false;
 
   const deliver = (snapshot: SyncedDrawState | null | undefined) => {
-    if (!snapshot) return;
-    const key = `${snapshot.eventStamp}:${snapshot.lastAction || ""}:${snapshot.drawPhase || ""}:${snapshot.lockedCount}`;
-    if (snapshot.eventStamp && snapshot.eventStamp === lastStamp && key === lastKey) {
+    if (disposed || !snapshot) return;
+
+    const pubId = snapshot.publisherId || null;
+    const isReset = snapshot.lastAction === "RESET";
+    const stamp = snapshot.eventStamp || 0;
+
+    // The same event arrives via BroadcastChannel, storage and SSE: handle it once
+    if (pubId && typeof snapshot.publisherSeq === "number") {
+      if (snapshot.publisherSeq <= (lastSeqByPublisher.get(pubId) ?? 0)) return;
+      lastSeqByPublisher.set(pubId, snapshot.publisherSeq);
+    }
+
+    // Ignore stale out-of-order packets arriving over slow Wi-Fi
+    if (
+      hasDelivered &&
+      !isReset &&
+      pubId &&
+      lastPublisherId === pubId &&
+      stamp > 0 &&
+      lastStamp > 0 &&
+      stamp < lastStamp
+    ) {
       return;
     }
-    if (snapshot.eventStamp) lastStamp = snapshot.eventStamp;
-    lastKey = key;
+
+    const actionKey = `${stamp}:${snapshot.lastAction || ""}:${snapshot.drawPhase || ""}:${snapshot.lockedCount}:${snapshot.countdownValue ?? ""}`;
+    const visualKey = `${snapshot.stageState}:${snapshot.drawPhase || ""}:${snapshot.winnerConfirmed ? 1 : 0}:${snapshot.selectedPrize?.id || ""}:${snapshot.selectedPrize?.image ? "img" : "noimg"}:${snapshot.eligibleCount}:${snapshot.totalRemainingPrizes}:${snapshot.pendingWinner?.roomNo || ""}:${snapshot.muted ? 1 : 0}:${snapshot.winners.length}:${snapshot.lockedCount}:${snapshot.countdownValue ?? ""}`;
+
+    if (snapshot.lastAction) {
+      if (hasDelivered && stamp === lastStamp && actionKey === lastActionKey) {
+        return;
+      }
+    } else if (hasDelivered && visualKey === lastVisualKey && stamp <= lastStamp) {
+      return;
+    }
+
+    hasDelivered = true;
+    if (isReset || !lastPublisherId || pubId === lastPublisherId || stamp >= lastStamp) {
+      if (stamp > 0) lastStamp = stamp;
+      if (pubId) lastPublisherId = pubId;
+    }
+    lastActionKey = actionKey;
+    lastVisualKey = visualKey;
     onUpdate(snapshot);
   };
 
@@ -166,7 +344,63 @@ export function subscribeStageState(onUpdate: (snapshot: SyncedDrawState) => voi
   };
   window.addEventListener("storage", onStorage);
 
+  const stopFallbackPolling = () => {
+    if (fallbackTimer) {
+      clearInterval(fallbackTimer);
+      fallbackTimer = null;
+    }
+  };
+
+  const startFallbackPolling = () => {
+    if (disposed || fallbackTimer) return;
+    const poll = () => {
+      if (disposed) return;
+      void fetchStageSnapshot().then((res) => {
+        if (res?.snapshot) {
+          deliver(res.snapshot);
+        }
+      });
+    };
+    poll();
+    fallbackTimer = setInterval(poll, 1200);
+  };
+
+  let eventSource: EventSource | null = null;
+  if (typeof EventSource !== "undefined") {
+    onConnectionChange?.("connecting");
+    try {
+      eventSource = new EventSource("/api/stage/stream");
+      eventSource.onopen = () => {
+        if (disposed) return;
+        stopFallbackPolling();
+        onConnectionChange?.("live");
+      };
+      eventSource.onmessage = (e: MessageEvent<string>) => {
+        if (disposed || !e.data) return;
+        try {
+          deliver(JSON.parse(e.data) as SyncedDrawState);
+        } catch {
+          // ignore malformed SSE event
+        }
+      };
+      eventSource.onerror = () => {
+        if (disposed) return;
+        onConnectionChange?.("reconnecting");
+        startFallbackPolling();
+      };
+    } catch {
+      onConnectionChange?.("reconnecting");
+      startFallbackPolling();
+    }
+  } else {
+    onConnectionChange?.("reconnecting");
+    startFallbackPolling();
+  }
+
   return () => {
+    disposed = true;
+    stopFallbackPolling();
+    if (eventSource) eventSource.close();
     if (ch) ch.close();
     window.removeEventListener("storage", onStorage);
   };

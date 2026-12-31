@@ -16,6 +16,14 @@ export interface PrizeItem {
   remaining: number;
   image?: string;
   svgKey?: "motor" | "tv" | "phone" | "voucher";
+  /** Short specs, shown on stage and in the winners list. */
+  detail?: string;
+}
+
+/** Prizes are named "Product - Brand"; brand is undefined when there is none. */
+export function splitPrizeName(name: string): [title: string, brand?: string] {
+  const [title, brand] = name.split(/\s+-\s+(?=[^-]*$)/);
+  return [title, brand];
 }
 
 export const PRIZE_SESSIONS: Array<{ id: PrizeSession; label: string; time: string }> = [
@@ -32,7 +40,7 @@ export const INITIAL_PRIZES: PrizeItem[] = [
     session: 1,
     quota: 1,
     remaining: 1,
-    image: "/images/prizes/dispenser.jpg",
+    image: "/images/prizes/dispenser.png",
   },
   {
     id: "dp1-kompor-rinnai",
@@ -40,7 +48,7 @@ export const INITIAL_PRIZES: PrizeItem[] = [
     session: 1,
     quota: 1,
     remaining: 1,
-    image: "/images/prizes/kompor-gas-rinnai.jpg",
+    image: "/images/prizes/kompor-gas-rinnai.png",
   },
   {
     id: "dp1-kipas-angin",
@@ -48,7 +56,7 @@ export const INITIAL_PRIZES: PrizeItem[] = [
     session: 1,
     quota: 1,
     remaining: 1,
-    image: "/images/prizes/kipas-angin-okayama.jpg",
+    image: "/images/prizes/kipas-angin-okayama.png",
   },
   {
     id: "dp1-hair-dryer",
@@ -56,7 +64,7 @@ export const INITIAL_PRIZES: PrizeItem[] = [
     session: 1,
     quota: 1,
     remaining: 1,
-    image: "/images/prizes/hair-dryer-xiaomi.jpg",
+    image: "/images/prizes/hair-dryer-xiaomi.png",
   },
 
   // DOORPRIZE 2 (22.20 - 22.45)
@@ -66,7 +74,7 @@ export const INITIAL_PRIZES: PrizeItem[] = [
     session: 2,
     quota: 1,
     remaining: 1,
-    image: "/images/prizes/rice-cooker-philips.jpg",
+    image: "/images/prizes/rice-cooker-philips.png",
   },
   {
     id: "dp2-air-fryer",
@@ -74,7 +82,7 @@ export const INITIAL_PRIZES: PrizeItem[] = [
     session: 2,
     quota: 1,
     remaining: 1,
-    image: "/images/prizes/air-fryer-samono.jpg",
+    image: "/images/prizes/air-fryer-samono.png",
   },
   {
     id: "dp2-chopper",
@@ -82,7 +90,7 @@ export const INITIAL_PRIZES: PrizeItem[] = [
     session: 2,
     quota: 1,
     remaining: 1,
-    image: "/images/prizes/chopper-cosmos-fp32.jpg",
+    image: "/images/prizes/chopper-cosmos-fp32.png",
   },
   {
     id: "dp2-microwave",
@@ -90,7 +98,7 @@ export const INITIAL_PRIZES: PrizeItem[] = [
     session: 2,
     quota: 1,
     remaining: 1,
-    image: "/images/prizes/microwave-mito-20l.jpg",
+    image: "/images/prizes/microwave-mito-20l.png",
   },
 
   // DOORPRIZE 3 (22.50 - 23.10)
@@ -100,7 +108,7 @@ export const INITIAL_PRIZES: PrizeItem[] = [
     session: 3,
     quota: 1,
     remaining: 1,
-    image: "/images/prizes/tv-hisense-qled.jpg",
+    image: "/images/prizes/tv-hisense-qled.png",
   },
   {
     id: "dp3-mixer-samono",
@@ -108,7 +116,7 @@ export const INITIAL_PRIZES: PrizeItem[] = [
     session: 3,
     quota: 1,
     remaining: 1,
-    image: "/images/prizes/stand-mixer-samono.jpg",
+    image: "/images/prizes/stand-mixer-samono.png",
   },
   {
     id: "dp3-kulkas-portable",
@@ -116,7 +124,7 @@ export const INITIAL_PRIZES: PrizeItem[] = [
     session: 3,
     quota: 1,
     remaining: 1,
-    image: "/images/prizes/kulkas-mini-gea.jpg",
+    image: "/images/prizes/kulkas-mini-gea.png",
   },
   {
     id: "dp3-voucher-business-suite",

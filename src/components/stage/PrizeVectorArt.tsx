@@ -45,11 +45,11 @@ export function PrizeVectorArt({ kind }: { kind: "motor" | "tv" | "phone" | "vou
     );
   }
   return (
-    <svg viewBox="0 0 360 220" className="w-full h-full max-h-[210px]">
+    <svg viewBox="28 36 304 148" className="w-full h-full">
       <rect x="34" y="42" width="292" height="136" rx="16" fill="#0f172a" stroke="#e2e8f0" strokeWidth="3.5" />
       <line x1="110" y1="42" x2="110" y2="178" stroke="#64748b" strokeWidth="2" strokeDasharray="6 6" />
       <text x="218" y="102" textAnchor="middle" fill="#ffffff" fontSize="18" fontWeight="800" letterSpacing="3">VIP SUITE</text>
-      <text x="218" y="128" textAnchor="middle" fill="#94a3b8" fontSize="11" letterSpacing="3">SWISS-BELHOTEL WATERFRONT</text>
+      <text x="218" y="128" textAnchor="middle" fill="#94a3b8" fontSize="9.5" letterSpacing="1">SWISS-BELHOTEL WATERFRONT</text>
     </svg>
   );
 }

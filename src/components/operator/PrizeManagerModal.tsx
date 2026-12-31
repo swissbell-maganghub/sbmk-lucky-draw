@@ -24,6 +24,7 @@ const VECTOR_OPTIONS: Array<{ value: VectorKey; label: string }> = [
 export function PrizeManagerModal({ open, editingPrize, onClose, onSave }: PrizeManagerModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [name, setName] = useState("");
+  const [detail, setDetail] = useState("");
   const [session, setSession] = useState<PrizeSession>(1);
   const [quota, setQuota] = useState("1");
   const [remaining, setRemaining] = useState("1");
@@ -38,6 +39,7 @@ export function PrizeManagerModal({ open, editingPrize, onClose, onSave }: Prize
 
     if (open) {
       setName(editingPrize?.name || "");
+      setDetail(editingPrize?.detail || "");
       setSession(editingPrize?.session ?? 1);
       setQuota(String(editingPrize?.quota ?? 1));
       setRemaining(String(editingPrize?.remaining ?? 1));
@@ -88,6 +90,7 @@ export function PrizeManagerModal({ open, editingPrize, onClose, onSave }: Prize
     onSave({
       id: editingPrize?.id || `prize-${Date.now()}`,
       name: trimmedName,
+      detail: detail.trim() || undefined,
       session,
       quota: parsedQuota,
       remaining: parsedRemaining,
@@ -135,6 +138,21 @@ export function PrizeManagerModal({ open, editingPrize, onClose, onSave }: Prize
               }}
               placeholder="e.g. 50&quot; Smart TV"
               className="w-full min-h-[44px] rounded-xl bg-slate-950 border border-slate-700 px-3.5 py-2 text-base sm:text-sm text-white placeholder:text-slate-500"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label htmlFor="prize-detail-input" className="block text-xs font-semibold text-slate-200">
+              Prize Details (optional)
+            </label>
+            <textarea
+              id="prize-detail-input"
+              rows={3}
+              maxLength={140}
+              value={detail}
+              onChange={(e) => setDetail(e.target.value)}
+              placeholder="Specs shown on the LED, one per line"
+              className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3.5 py-2 text-base sm:text-sm text-white placeholder:text-slate-500"
             />
           </div>
 

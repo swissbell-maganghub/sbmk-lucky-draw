@@ -234,11 +234,22 @@ body {
   }
 }
 
+/* Stage sizes are written for a 1920x1080 screen and scale with it: 1 unit (--u) = 1px there. */
+.stage-root {
+  --u: min(calc(100vw / 1920), calc(100dvh / 1080));
+}
+
+@media (orientation: portrait) {
+  .stage-root {
+    --u: min(calc(100vw / 1300), calc(100dvh / 1500));
+  }
+}
+
 .chrome-stage-card {
-  background: linear-gradient(155deg, rgba(255, 255, 255, 0.06), rgba(6, 6, 8, 0.94));
+  /* No backdrop blur: it re-blurs the moving globe every frame and made the winner screen stutter */
+  background: linear-gradient(155deg, rgba(27, 27, 31, 0.96), rgba(6, 6, 8, 0.96));
   border: 1px solid rgba(255, 255, 255, 0.24);
   box-shadow: 0 28px 80px rgba(0, 0, 0, 0.82), inset 0 1px 0 rgba(255, 255, 255, 0.18);
-  backdrop-filter: blur(14px);
 }
 
 .char-cell {
@@ -280,8 +291,8 @@ body {
   position: absolute;
   left: 50%;
   top: 50%;
-  width: 240px;
-  height: 240px;
+  width: calc(420 * var(--u, 1px));
+  height: calc(420 * var(--u, 1px));
   border-radius: 9999px;
   border: 1.5px solid rgba(255, 255, 255, 0.82);
   box-shadow: 0 0 38px rgba(255, 255, 255, 0.35);
@@ -328,11 +339,52 @@ body {
   animation: spinIndeterminate 1.1s linear infinite;
 }
 
+/* Standby titles: a light whooshes across, then the text blinks twice.
+   Two blinks per 5s cycle: stays well under the 3-flashes-per-second safety limit. */
+@keyframes titleBlink {
+  0%, 20%, 28%, 36%, 100% {
+    opacity: 1;
+  }
+  24%, 32% {
+    opacity: 0.15;
+  }
+}
+
+@keyframes titleWhoosh {
+  0% {
+    background-position: 130% 0;
+  }
+  18%, 100% {
+    background-position: -30% 0;
+  }
+}
+
+.title-blink {
+  animation: titleBlink 5s ease-in-out var(--blink-delay, 0s) infinite;
+}
+
+.title-whoosh {
+  position: relative;
+}
+
+.title-whoosh::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(105deg, transparent 38%, #fff 47%, #fff 53%, transparent 62%) 130% 0 / 250% 100% no-repeat;
+  -webkit-mask: var(--title) center / 100% 100% no-repeat;
+  mask: var(--title) center / 100% 100% no-repeat;
+  animation: titleWhoosh 5s ease-in-out var(--blink-delay, 0s) infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .char-cell.locked,
   .shockwave-ring,
   .reveal-bloom,
-  .spin-indeterminate-bar {
+  .spin-indeterminate-bar,
+  .title-blink,
+  .title-whoosh::after {
     animation: none;
   }
 }
